@@ -68,9 +68,9 @@ stdout/stderr입니다. 목적이 다르므로 별도 기록으로 다룹니다.
 운영하는 데 필요한 가시성을 제공하며, 전체 모니터링·로그 분석·알림 플랫폼을 대체하는
 것을 목표로 하지 않습니다.
 
-## v0.1.13 릴리스
+## v0.1.14 릴리스
 
-[바이너리와 서명된 체크섬 다운로드](https://github.com/sponzey-lab/Fleet/releases/tag/v0.1.13) · [npm 패키지](https://www.npmjs.com/package/@sponzey/fleet/v/0.1.13) · [상세 릴리스 노트](docs/release-notes-mvp.md)
+[바이너리와 서명된 체크섬 다운로드](https://github.com/sponzey-lab/Fleet/releases/tag/v0.1.14) · [npm 패키지](https://www.npmjs.com/package/@sponzey/fleet/v/0.1.14) · [상세 릴리스 노트](docs/release-notes-mvp.md)
 
 v0.0.20 이후 변경 사항
 
@@ -79,6 +79,10 @@ v0.0.20 이후 변경 사항
 - Run과 Runbooks에서 Agent 또는 라벨을 각각 선택합니다. 대상이 변경되면 확인이 해제되고, 저장된 출력에서 승인과 감사 기록을 추적할 수 있습니다.
 - 새 작업을 시작하기 전에 저장 공간을 확인합니다. 연결 중단 후에는 저장된 결과를 다시 전달하고 실행 여부가 불확실하면 직접 확인하도록 안내합니다. 정책 수정 후에는 새 검사로 원래 위반의 해결 여부를 검증합니다.
 - Linux Controller 서비스 설치 시 HTTPS를 설정할 수 있습니다. 지원되는 비밀값 템플릿에는 OpenBao KV v2 참조를 사용할 수 있습니다. [업그레이드 및 복구 범위](docs/release-notes-mvp.md)를 확인하세요.
+
+### v0.1.13 (미게시)
+
+러너 이미지 변경으로 카탈로그 검증에서 게시가 중단되어 [v0.1.13 태그](https://github.com/sponzey-lab/Fleet/tree/v0.1.13)를 보존했습니다. 위 변경 사항은 v0.1.14에서 설치할 수 있습니다.
 
 ## 현재 개발 상태와 지원 범위
 

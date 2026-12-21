@@ -1,6 +1,6 @@
 # Sponzey Fleet Feature Matrix
 
-v0.1.13 기준 지원 범위입니다. 검증한 구성과 추가 제약은 [릴리스 노트](release-notes-mvp.md)를 참고하세요.
+v0.1.14 기준 지원 범위입니다. 검증한 구성과 추가 제약은 [릴리스 노트](release-notes-mvp.md)를 참고하세요.
 
 프로젝트 범위·우선순위·단계는 [문서 지도](../.docs/README.md),
 [기능 지도](../.docs/product/capabilities.md), [전체 계획](../.docs/plans/plan.md)이 소유한다.
@@ -98,7 +98,7 @@ Automated boundaries, actual Linux recovery, direct/catalog Admin artifact inspe
 resource cleanup have passed scoped acceptance. Actual catalog preflight exposed an existing missing
 `file_copy` capability report; its truthful producer correction keeps privilege and unsupported-target
 guards intact. Other RES-003 paths, retention/purge/nonce policy and whole P-07 release acceptance
-remain separate. Exact acceptance evidence belongs to the [archived phase016 records](../.tasks/phase016/task-list.md).
+remain separate. Exact acceptance evidence belongs to the archived phase016 records (local file `.tasks/phase016/task-list.md`).
 
 <a id="planned-remediation-result-and-verification-connection"></a>
 
@@ -144,7 +144,7 @@ fresh official native/Linux builds, actual compiled Controller asset checks and 
 Hosted workflow execution, Linux binary runtime, manual/registry gates and publishing were not
 performed for this unit. Synthetic browser APIs are distinct from actual Controller asset serving.
 See the [acceptance contract](../.docs/architecture/quality-targets.md#ui-002) and
-[verification records](../.tasks/phase015/task-list.md). UI-002 acceptance does not establish the remaining
+verification records (local file `.tasks/phase015/task-list.md`). UI-002 acceptance does not establish the remaining
 RES-003/004, retention or whole P-07 release readiness.
 
 | 기능 | 상태 | 현재 기준 |
@@ -187,7 +187,7 @@ RES-003/004, retention or whole P-07 release readiness.
 
 | 기능 | 상태 | 현재 기준 |
 | --- | --- | --- |
-| npm wrapper `@sponzey/fleet` | Implemented | Linux x64 로컬 tarball의 실제 오프라인 npm 설치, native SHA-256 및 HTTPS unit 미리보기 경로 일치. 후보의 공개 registry 설치는 미확인. [설치 기록](../.tasks/phase021/task0001-0001.md) |
+| npm wrapper `@sponzey/fleet` | Implemented | Linux x64 로컬 tarball의 실제 오프라인 npm 설치, native SHA-256 및 HTTPS unit 미리보기 경로 일치. 후보의 공개 registry 설치는 미확인. 로컬 설치 기록 `.tasks/phase021/task0001-0001.md` |
 | Platform npm packages | Implemented | darwin/linux arm64/x64 |
 | GitHub Actions npm publish | Implemented | matching tag workflow |
 | Standalone release tarballs | Implemented | release workflow artifact packaging and checksum verification script |

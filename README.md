@@ -73,9 +73,9 @@ the command's stdout/stderr. These are separate records with different purposes.
 Fleet provides the visibility needed to operate its jobs and policies. It does
 not aim to replace a full metrics, logging, or alerting platform.
 
-## Release v0.1.13
+## Release v0.1.14
 
-[Download Fleet and signed checksums](https://github.com/sponzey-lab/Fleet/releases/tag/v0.1.13) · [npm package](https://www.npmjs.com/package/@sponzey/fleet/v/0.1.13) · [Detailed release notes](docs/release-notes-mvp.md)
+[Download Fleet and signed checksums](https://github.com/sponzey-lab/Fleet/releases/tag/v0.1.14) · [npm package](https://www.npmjs.com/package/@sponzey/fleet/v/0.1.14) · [Detailed release notes](docs/release-notes-mvp.md)
 
 Changes since v0.0.20
 
@@ -84,6 +84,10 @@ Changes since v0.0.20
 - Review the exact Agent or label selection separately in Run and Runbooks. Changing the target clears confirmation. Follow stored output back to the approval and audit records.
 - Check storage capacity before starting new work. After an interruption, Fleet can deliver stored results again and flags uncertain execution for manual inspection. Remediation uses a fresh check to verify the original finding.
 - Configure HTTPS in Linux Controller service installations and use OpenBao KV v2 references for supported secret templates. See the [upgrade and recovery limits](docs/release-notes-mvp.md).
+
+### v0.1.13 (unpublished)
+
+The [v0.1.13 tag](https://github.com/sponzey-lab/Fleet/tree/v0.1.13) was preserved after the runner image changed and the catalog check stopped publication. Use v0.1.14 for the changes above.
 
 ## Development status and current scope
 
