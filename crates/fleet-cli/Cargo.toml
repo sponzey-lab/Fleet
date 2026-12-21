@@ -26,3 +26,16 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 tokio-rustls = { workspace = true }
 tungstenite = { workspace = true }
+zeroize = "1"
+tracing = { workspace = true }
+tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs", "termios"] }
+signal-hook = { version = "0.3.18", default-features = false }
+
+[dev-dependencies]
+rusqlite = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { workspace = true, features = ["pty"] }

@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import {apiSchema,record,requiredValue,requestBody} from "./test-support.js";
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const indexPath = join(root, "index.html");
@@ -11,30 +12,59 @@ const schemaPath = join(root, "api.schema.json");
 const tsconfigPath = join(root, "tsconfig.json");
 const openapiPath = join(root, "..", "docs", "openapi.json");
 
+/** @param {unknown} condition @param {string} message @returns {asserts condition} */
 function assert(condition, message) {
   if (!condition) {
     throw new Error(message);
   }
 }
 
+/** @param {string} path */
 function normalizeSchemaPath(path) {
   return String(path).replaceAll(/\{[^}]+\}/g, "{param}");
 }
 
+/** @param {string} path @param {string} [method] */
 function findCall(path, method = "GET") {
-  return calls.find((call) => call.path === path && (call.options.method || "GET") === method);
+  const call=calls.find((call) => call.path === path && (call.options.method || "GET") === method);
+  assert(call,`Expected API call: ${method} ${path}`);
+  return call;
 }
+
+/** @param {unknown} value */
+function requiredNumber(value){assert(typeof value==="number","Expected numeric fixture metric");return value;}
 
 const index = readFileSync(indexPath, "utf8");
 const styles = readFileSync(stylesPath, "utf8");
 const app = readFileSync(appPath, "utf8");
-const schema = JSON.parse(readFileSync(schemaPath, "utf8"));
-const tsconfig = JSON.parse(readFileSync(tsconfigPath, "utf8"));
-const openapi = JSON.parse(readFileSync(openapiPath, "utf8"));
+const schema = apiSchema(JSON.parse(readFileSync(schemaPath, "utf8")));
+const tsconfig = record(JSON.parse(readFileSync(tsconfigPath, "utf8")));
+const openapi = record(JSON.parse(readFileSync(openapiPath, "utf8")));
 
 assert(index.includes("Sponzey Fleet Admin"), "index must name the admin UI");
 assert(index.includes('class="admin-shell"'), "index must provide the admin application shell");
 assert(index.includes('class="admin-sidebar"'), "index must provide a left-side navigation region");
+assert(app.includes("const catalogPanel ="), "production Admin must compose the tested Catalog panel");
+for (const level of ["sources", "revisions", "documents"]) {
+  for (const action of ["status", "first", "next", "retry"]) {
+    assert(index.includes(`id="catalog-${level}-${action}"`), `catalog ${level} must expose ${action}`);
+  }
+}
+assert(!index.includes("Controller online"), "sidebar must not claim unobserved Controller health");
+assert(!/v\d+\.\d+\.\d+ · SQLite/.test(index), "sidebar must not hardcode a runtime version or backend");
+assert(index.includes("History snapshot. Refresh to update; select a job for its current result."), "job history must distinguish its snapshot from the selected live result");
+assert(styles.includes(".job-row:hover:not(:disabled)"), "history card hover must override the generic action-button fill without losing text contrast");
+const accentSoftValues = [...styles.matchAll(/--accent-soft:\s*(#[a-fA-F0-9]{6})/g)];
+/** @param {string} hex */
+function luminance(hex) {
+  const channels = [1, 3, 5].map((offset) => parseInt(hex.slice(offset, offset + 2), 16) / 255)
+    .map((value) => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4);
+  return channels[0] * 0.2126 + channels[1] * 0.7152 + channels[2] * 0.0722;
+}
+const selectedBackground = accentSoftValues.at(-1)?.[1];
+assert(selectedBackground && (luminance(selectedBackground) + 0.05) / (luminance("#687385") + 0.05) >= 4.5,
+  "selected Agent secondary text must retain readable contrast on the final accent surface");
+
 assert(index.indexOf('class="admin-sidebar"') < index.indexOf('<main>'), "sidebar must precede the work area");
 assert(index.includes('id="page-title"'), "index must expose the current route title");
 assert(index.includes('id="page-subtitle"'), "index must expose the current route description");
@@ -54,11 +84,13 @@ for (const fieldId of [
   "remediation-job-id",
   "remediation-runbook-document",
   "runbook-document",
+  "runbook-target-mode",
+  "runbook-agent",
   "runbook-selector",
   "policy-source",
   "policy-schedule-interval",
 ]) {
-  const fieldPattern = new RegExp(`<div class="form-field[^"\\n]*">\\s*<label[^>]*for="${fieldId}"[\\s\\S]*?id="${fieldId}"`);
+  const fieldPattern = new RegExp(`<div (?:id="[^"]+" )?class="form-field[^"\\n]*"(?: hidden)?>\\s*<label[^>]*for="${fieldId}"[\\s\\S]*?id="${fieldId}"`);
   assert(fieldPattern.test(index), `${fieldId} must keep its label and control in one form field`);
 }
 for (const route of ["overview", "agents", "run", "runbooks", "policies", "remediations", "audit", "settings"]) {
@@ -90,14 +122,13 @@ assert(app.includes("hashchange"), "app must respond to browser history route ch
 assert(app.includes("focus: true"), "hash navigation must request route focus restoration");
 assert(app.includes("preventScroll: true"), "route focus must preserve scroll position");
 assert(!app.includes("localStorage"), "route state must not persist credentials in browser storage");
-assert(app.includes("loadCatalogRevisions"), "catalog source selection must load durable revisions");
-assert(app.includes("loadCatalogDocuments"), "catalog revision selection must load document metadata");
-assert(app.includes("submitCatalogAction"), "catalog mutations must use explicit action submission");
-assert(app.includes("catalogActionInFlight"), "catalog actions must prevent duplicate submissions while a request is pending");
+assert(app.includes("explorer.selectSource(value)"), "catalog source selection must use the scoped metadata owner");
+assert(app.includes("explorer.selectRevision(value)"), "catalog revision selection must use the scoped metadata owner");
+assert(app.includes("createCatalogActionPanel"), "catalog mutations must use explicit action submission");
+assert(app.includes("const owner = createCatalogActions"), "Catalog form must use the tested mutation and duplicate-request owner");
 assert(index.includes("id=\"agents-list\""), "index must expose the agents surface");
 assert(index.includes("id=\"agent-detail\""), "index must expose selected agent detail");
-assert(index.includes("id=\"revoke-agent-key\""), "index must expose agent key revocation");
-assert(index.includes(">Revoke Agent</button>"), "index must label agent revocation by agent");
+assert(index.includes("id=\"agent-revoke-dialog\""), "index must expose Agent key confirmation");
 assert(index.includes("id=\"transport-warning\""), "index must expose HTTP transport warning");
 assert(index.includes("id=\"signing-rotation-panel\""), "index must expose controller signing surface");
 assert(index.includes("id=\"signing-rotation-status\""), "index must expose signing rotation status");
@@ -112,6 +143,12 @@ assert(index.includes("id=\"metrics-range\""), "index must expose metrics range 
 assert(index.includes("id=\"metrics-chart\""), "index must expose metrics trend charts");
 assert(index.includes("id=\"metrics-panel\""), "index must expose the metrics surface");
 assert(index.includes("id=\"drift-panel\""), "index must expose the drift surface");
+const controllerSettingsStart = index.indexOf('<section id="controller-settings-panel"');
+const controllerSettingsEnd = index.indexOf("</section>", controllerSettingsStart);
+const factsPanelStart = index.indexOf('<article class="panel" data-route="agents">', controllerSettingsStart);
+const driftPanelStart = index.indexOf('<article class="panel" data-route="policies" data-route-focus="policies"', controllerSettingsStart);
+assert(controllerSettingsStart >= 0 && controllerSettingsEnd >= 0 && factsPanelStart > controllerSettingsEnd, "agent facts and metrics must stay outside the hidden Controller settings section");
+assert(driftPanelStart > controllerSettingsEnd, "drift must stay outside the hidden Controller settings section");
 assert(index.includes("id=\"drift-history\""), "index must expose drift history");
 assert(index.includes("id=\"audit-list\""), "index must expose the audit surface");
 assert(index.includes("id=\"audit-category\""), "index must expose audit category filtering");
@@ -122,10 +159,23 @@ assert(index.includes("id=\"command-selector\""), "run command form must expose 
 assert(index.includes("id=\"preview-command-targets\""), "run command form must expose target preview action");
 assert(index.includes("id=\"command-target-preview\""), "run command form must expose target preview result");
 assert(index.includes("id=\"job-targets\""), "index must expose target assignment table");
+assert(/<div(?=[^>]*id="job-targets")(?=[^>]*tabindex="0")(?=[^>]*role="region")(?=[^>]*aria-label="Selected job assignments")[^>]*>/.test(index), "assignment overflow must be a named keyboard-accessible scroll region");
 assert(index.includes("id=\"job-artifacts\""), "index must expose rendered artifact list");
 assert(index.includes("id=\"job-output\""), "index must expose job output");
+assert(index.includes('class="panel job-panel job-result-panel" data-route="run runbooks"'), "selected Job results must be shared by Run and Runbooks");
+for (const id of ["job-observation-status", "job-last-updated", "pause-job-observation", "resume-job-observation", "browse-job-output", "next-job-output-page", "job-output-info", "clear-admin-token"]) {
+  assert(index.includes(`id="${id}"`), `index must expose ${id}`);
+}
+assert(index.includes('id="job-observation-status" role="status"'), "observation changes must be announced independently of output");
+assert(/import\s*\{[^}]*\bcreateJobObserver\b[^}]*\}\s*from\s*"\.\/job-observer\.js"/.test(app), "app must use the tested read owner");
+assert(app.includes('import { createJobOutputReader } from "./job-output-reader.js"'), "app must load the bounded output reader");
+assert(app.includes('outputReaderFactory: () => createJobOutputReader({ api })'), "production must explicitly compose page-only output reads");
+assert(!app.includes("async function pollJobOutput(jobId)"), "retired capped polling must not compete with the single owner");
+assert(app.includes('findAdminElement("div", "#jobs-list")?.addEventListener("click"') && app.includes('adminClosest(event,"[data-job-id]")'), "history must retain delegated selection after approval refresh");
+assert(app.includes('jobObservation?.setContext(adminViewContext(route))') && app.includes('authGeneration: api.getAuthGeneration()'), "route changes must update observation ownership");
 assert(index.includes("Run a command or select a job"), "job output placeholder must not look like a completed empty result");
 assert(index.includes("id=\"jobs-list\""), "index must expose job history");
+assert(/<article class="panel job-history-panel" data-route="run runbooks">[\s\S]*?id="jobs-list"/.test(index), "both workspaces must allow reopening past jobs from the same history");
 assert(index.includes("id=\"approvals-list\""), "index must expose approval queue");
 assert(index.includes("id=\"remediations-list\""), "index must expose remediation queue");
 assert(index.includes("id=\"remediation-form\""), "index must expose remediation action form");
@@ -183,20 +233,21 @@ assert(
   !app.includes('querySelectorAll("[data-agent-id]")'),
   "app must not attach per-render agent button handlers",
 );
-assert(tsconfig.compilerOptions.checkJs, "tsconfig must enable JS type checking");
+assert(record(tsconfig.compilerOptions).checkJs, "tsconfig must enable JS type checking");
 assert(schema.schema_version === "mvp-1", "API schema version must match MVP client");
 for (const name of ["markRemediationRunning", "recordRemediationResult", "verifyRemediation"]) {
   assert(schema.endpoints.find((entry) => entry.name === name)?.deprecated === true, `${name} must be marked deprecated`);
 }
-const remediationResponseSchema = openapi.components?.schemas?.RemediationRequestResponse;
-assert(remediationResponseSchema?.properties?.lifecycle_source, "OpenAPI must expose persisted lifecycle source");
+const remediationResponseSchema = record(record(record(openapi.components).schemas).RemediationRequestResponse);
+assert(record(remediationResponseSchema.properties).lifecycle_source, "OpenAPI must expose persisted lifecycle source");
 for (const path of ["/api/remediations/{remediation_id}/running", "/api/remediations/{remediation_id}/result", "/api/remediations/{remediation_id}/verify"]) {
-  const operation = openapi.paths?.[path]?.post;
-  assert(operation?.deprecated === true, `${path} must be deprecated in OpenAPI`);
-  assert(operation?.responses?.["409"], `${path} must document its conflict response`);
-  assert(!operation?.responses?.["200"], `${path} must not document a successful lifecycle mutation`);
+  const operation = record(record(record(openapi.paths)[path]).post);
+  assert(operation.deprecated === true, `${path} must be deprecated in OpenAPI`);
+  assert(record(operation.responses)["409"], `${path} must document its conflict response`);
+  assert(!record(operation.responses)["200"], `${path} must not document a successful lifecycle mutation`);
 }
 for (const endpoint of [
+  "getStorageStatus",
   "listAgents",
   "getLatestFacts",
   "listFacts",
@@ -209,6 +260,7 @@ for (const endpoint of [
   "listCatalogSources",
   "registerCatalogSource",
   "startCatalogSync",
+  "getCatalogSyncOperation",
   "activateCatalogRevision",
   "listCatalogRevisions",
   "listCatalogDocuments",
@@ -246,6 +298,7 @@ for (const endpoint of [
   "createCommandJob",
   "createDriftCheckJob",
   "createRunbookJob",
+  "createCatalogRunbookJob",
 ]) {
   assert(
     schema.endpoints.some((entry) => entry.name === endpoint),
@@ -253,8 +306,8 @@ for (const endpoint of [
   );
 }
 const openapiOperations = new Set();
-for (const [path, operations] of Object.entries(openapi.paths || {})) {
-  for (const method of Object.keys(operations || {})) {
+for (const [path, operations] of Object.entries(record(openapi.paths))) {
+  for (const method of Object.keys(record(operations))) {
     openapiOperations.add(`${method.toUpperCase()} ${normalizeSchemaPath(path)}`);
   }
 }
@@ -318,8 +371,8 @@ const {
   formatKilobytes,
   memoryUsedPercent,
   agentDisplayStatus,
-} = await import(appPath);
-const { API_SCHEMA_VERSION, createApiClient, normalizeAdminToken } = await import(clientPath);
+} = await import("../app.js");
+const { API_SCHEMA_VERSION, createApiClient, normalizeAdminToken } = await import("../api-client.js");
 assert(API_SCHEMA_VERSION === schema.schema_version, "API client and schema versions must match");
 assert(normalizeAdminToken(" admin-token \n") === "admin-token", "client must trim admin tokens");
 assert(
@@ -336,7 +389,7 @@ assert(
 );
 const catalogCommit = "a".repeat(40);
 assert(
-  renderCatalogSources([{ id: "public-operations", reference: "main", active_commit: catalogCommit }], "public-operations").includes("active"),
+  renderCatalogSources([{ id: "public-operations", url:"https://example.com/catalog.git", reference: "main", active_commit: catalogCommit }], "public-operations").includes("active"),
   "catalog sources must show the explicit active revision state",
 );
 assert(
@@ -352,7 +405,7 @@ assert(
   "catalog documents must show metadata without rendering document bodies",
 );
 
-const calls = [];
+/** @type {{path:string,options:import('../types/api.js').FetchOptions}[]} */ const calls = [];
 const client = createApiClient({
   tokenProvider: () => "admin-token",
   fetchImpl: async (path, options) => {
@@ -365,6 +418,7 @@ const client = createApiClient({
   },
 });
 await client.listAgents();
+await client.getStorageStatus();
 await client.getLatestFacts("agent/1");
 await client.listFacts("agent/1", { limit: 25, before: "2:10" });
 await client.getLatestMetrics("agent/1");
@@ -376,6 +430,7 @@ await client.listPolicies();
 await client.listCatalogSources({ limit: 10, after: "public-catalog" });
 await client.registerCatalogSource({ source_id: "public-catalog", url: "https://example.com/catalog.git", reference: "main" });
 await client.startCatalogSync("public/catalog", { operation_id: "sync-001" });
+await client.getCatalogSyncOperation("public/catalog", "sync-001");
 await client.activateCatalogRevision("public/catalog", { commit: "a".repeat(40) });
 await client.listCatalogRevisions("public/catalog", { limit: 10, after: "a".repeat(40) });
 await client.listCatalogDocuments("public/catalog", "a".repeat(40), { limit: 10, after: "runbooks/web service.yaml" });
@@ -421,10 +476,11 @@ await client.exportAudit({ category: "security", limit: 25, before: "3:1" });
 await client.listEnrollmentTokens();
 await client.createEnrollmentToken({ labels: "role=web", max_uses: 1, expires_in_seconds: 60 });
 await client.revokeEnrollmentToken("et/1");
-await client.createCommandJob({ job_id: "job-1" });
-await client.createDriftCheckJob({ job_id: "job-drift-1" });
-await client.createRunbookJob({ job_id: "job-runbook-1" });
+await client.createCommandJob({ job_id: "job-1",program:"uptime",timeout_seconds:30,confirmed_high_risk:true,target_agent_ids:["agent-1"] });
+await client.createDriftCheckJob({ job_id: "job-drift-1",policy_document:"kind: Policy",target_agent_ids:["agent-1"] });
+await client.createRunbookJob({ job_id: "job-runbook-1",runbook_document:"kind: Runbook",confirmed_high_risk:true,target_agent_ids:["agent-1"] });
 assert(findCall("/api/agents"), "client must call agents endpoint");
+assert(findCall("/api/storage").options.cache === "no-store", "storage diagnostics must bypass caches");
 assert(
   findCall("/api/agents/agent%2F1/facts/latest"),
   "client must encode agent ids in paths",
@@ -516,7 +572,7 @@ assert(
   "client must POST staged signing rollout ticks",
 );
 assert(
-  JSON.parse(findCall("/api/controller/signing-rotation/rollout-trust-bundle/staged", "POST").options.body)
+  record(requestBody(requiredValue(findCall("/api/controller/signing-rotation/rollout-trust-bundle/staged", "POST")).options))
     .batch_size === 1,
   "client must serialize staged signing rollout body",
 );
@@ -596,7 +652,7 @@ assert(
   "client must attach bearer token",
 );
 
-const bearerCalls = [];
+/** @type {{path:string,options:import('../types/api.js').FetchOptions}[]} */ const bearerCalls = [];
 const bearerClient = createApiClient({
   tokenProvider: () => " Bearer admin-token \n",
   fetchImpl: async (path, options) => {
@@ -614,7 +670,7 @@ assert(
   "client must normalize pasted bearer tokens before sending",
 );
 
-const unauthenticatedCalls = [];
+/** @type {{path:string,options:import('../types/api.js').FetchOptions}[]} */ const unauthenticatedCalls = [];
 const unauthenticatedClient = createApiClient({
   tokenProvider: () => "",
   fetchImpl: async (path, options) => {
@@ -709,8 +765,9 @@ const detailHtml = renderAgentDetail({
   assigned_policy_ids: ["nginx-running"],
   capabilities: ["persistent_session", "command_execution"],
   capability_reported_at_ms: 2000,
-});
+}, false, true);
 assert(detailHtml.includes("Assigned policies"), "agent detail must include policy assignment summary");
+assert(detailHtml.includes('data-revoke-agent="agent-1"'), "the detail action must identify the Agent key");
 assert(detailHtml.includes("nginx-running"), "agent detail must render assigned policy ids");
 assert(detailHtml.includes("Capabilities"), "agent detail must include capability summary");
 assert(detailHtml.includes("command_execution"), "agent detail must render reported capabilities");
@@ -818,9 +875,9 @@ const chartHtml = renderTelemetryCharts(
     },
   ],
   [
-    { label: "CPU used", unit: "%", read: (body) => body.cpu.usage_percent },
-    { label: "Memory used", unit: "%", read: (body) => (body.memory.used_kb / body.memory.total_kb) * 100 },
-    { label: "Disk used", unit: "%", read: (body) => body.disk.used_percent },
+    { label: "CPU used", unit: "%", read: (body) => requiredNumber(requiredValue(body.cpu).usage_percent) },
+    { label: "Memory used", unit: "%", read: (body) => (requiredNumber(requiredValue(body.memory).used_kb) / requiredNumber(requiredValue(body.memory).total_kb)) * 100 },
+    { label: "Disk used", unit: "%", read: (body) => requiredNumber(requiredValue(body.disk).used_percent) },
   ],
 );
 assert(chartHtml.includes("Last 5 minutes"), "telemetry chart must label the five minute window");
@@ -832,13 +889,17 @@ const chartRangeHtml = renderTelemetryCharts(
     { agent_system_time_ms: 1000, body: { cpu: { usage_percent: 10 } } },
     { agent_system_time_ms: 600000, body: { cpu: { usage_percent: 20 } } },
   ],
-  [{ label: "CPU used", unit: "%", read: (body) => body.cpu.usage_percent }],
+  [{ label: "CPU used", unit: "%", read: (body) => requiredNumber(requiredValue(body.cpu).usage_percent) }],
   "empty",
   900000,
 );
 assert(chartRangeHtml.includes("Last 15 minutes"), "metrics chart must reflect selected range");
 
+const compliantReport = { status:"compliant", policy_name:"baseline", resolved:false };
+assert(!/open|not resolved/.test(renderDrift(compliantReport)), "Compliant report must not appear open");
+assert(!/open|not resolved/.test(renderDriftHistory({items:[compliantReport]})), "Compliant history must not appear open");
 const driftHtml = renderDrift({
+  report_id: "<42>",
   policy_name: "nginx-running",
   status: "drifted",
   expected: "service nginx running",
@@ -852,9 +913,11 @@ assert(driftHtml.includes("Agent time 1970-01-01T00:00:02.000Z"), "drift rendere
 assert(driftHtml.includes("Expected"), "drift renderer must include expected section");
 assert(driftHtml.includes("service nginx stopped"), "drift renderer must include actual detail");
 assert(driftHtml.includes("not resolved"), "drift renderer must show remediation state");
+assert(driftHtml.includes("Report #&lt;42&gt;"), "drift renderer must escape the stored report identifier");
 const driftHistoryHtml = renderDriftHistory({
   items: [
     {
+      report_id: "42",
       policy_name: "nginx-running",
       status: "drifted",
       checked_at_ms: 1000,
@@ -867,12 +930,13 @@ const driftHistoryHtml = renderDriftHistory({
 assert(driftHistoryHtml.includes("nginx-running"), "drift history must include policy names");
 assert(driftHistoryHtml.includes("drifted"), "drift history must include status");
 assert(driftHistoryHtml.includes("job-remediate-1"), "drift history must show remediation resolution job");
+assert(driftHistoryHtml.includes("Report #42"), "drift history must identify the stored report");
 
 const auditHtml = renderAudit([
   { category: "security", action: "invalid_signature", actor: "system", target: "agent-1", value_kind: "redacted", value: "redacted" },
 ]);
 assert(auditHtml.includes("invalid_signature"), "audit renderer must include event action");
-const signingStatusHtml = renderControllerSigningRotationStatus({
+const signingStatusFixture = {
   controller_id: "default-controller",
   persisted_record_present: true,
   persisted_state: "dual_trust_active",
@@ -892,7 +956,8 @@ const signingStatusHtml = renderControllerSigningRotationStatus({
   previous_public_key_path: "/var/lib/fleet/controller/controller_public.key.bak",
   controller_public_key: "-----BEGIN PUBLIC KEY-----secret-marker",
   admin_token: "admin-token-secret",
-});
+};
+const signingStatusHtml = renderControllerSigningRotationStatus(signingStatusFixture);
 assert(signingStatusHtml.includes("dual_trust_active"), "signing status must render persisted state");
 assert(signingStatusHtml.includes("agents_migrating"), "signing status must render agent rollout state");
 assert(signingStatusHtml.includes("new-fp-12345678"), "signing status must render fingerprint prefixes");
@@ -907,7 +972,7 @@ const stagedRequest = buildStagedTrustBundleRequest({
   ackTimeoutSeconds: "30",
 });
 assert(stagedRequest.previous_public_key_path?.endsWith("controller_public.key.bak"), "staged request must trim previous public key path");
-assert(stagedRequest.agent_ids.length === 3, "staged request must parse explicit agent ids");
+assert(requiredValue(stagedRequest.agent_ids).length === 3, "staged request must parse explicit agent ids");
 assert(stagedRequest.batch_size === 2, "staged request must parse batch size");
 assert(stagedRequest.max_failures === 1, "staged request must parse max failures");
 assert(stagedRequest.ack_timeout_seconds === 30, "staged request must parse ack timeout");
@@ -918,7 +983,7 @@ try {
   invalidStagedRequestFailed = true;
 }
 assert(invalidStagedRequestFailed, "staged request must reject invalid batch size");
-const stagedResultHtml = renderStagedTrustBundleResult({
+const stagedResultFixture = {
   controller_id: "default-controller",
   persisted_state: "dual_trust_active",
   rollout_state: "waiting_for_ack",
@@ -938,14 +1003,15 @@ const stagedResultHtml = renderStagedTrustBundleResult({
   previous_public_key_path: "/var/lib/fleet/controller/controller_public.key.bak",
   controller_public_key: "-----BEGIN PUBLIC KEY-----secret-marker",
   admin_token: "admin-token-secret",
-});
+};
+const stagedResultHtml = renderStagedTrustBundleResult(stagedResultFixture);
 assert(stagedResultHtml.includes("waiting_for_ack"), "staged result must render rollout state");
 assert(stagedResultHtml.includes("agent-2"), "staged result must render agent result ids");
 assert(stagedResultHtml.includes("sent"), "staged result must render agent result status");
 assert(!stagedResultHtml.includes("BEGIN PUBLIC KEY"), "staged result must not render key bodies");
 assert(!stagedResultHtml.includes("controller_public.key.bak"), "staged result must not render local key paths");
 assert(!stagedResultHtml.includes("admin-token-secret"), "staged result must not render admin tokens");
-const jobsHtml = renderJobs([
+const jobsFixture = [
   {
     id: "job-1",
     status: "running",
@@ -979,13 +1045,14 @@ const jobsHtml = renderJobs([
       },
     ],
   },
-]);
+];
+const jobsHtml = renderJobs(jobsFixture);
 assert(jobsHtml.includes("job-1"), "job renderer must include job id");
 assert(jobsHtml.includes("uptime -a"), "job renderer must include command summary");
 assert(jobsHtml.includes("delivered"), "job renderer must include controller dispatch state");
 assert(jobsHtml.includes("1 target(s), 1 connected"), "job renderer must use API target connection state");
 assert(jobsHtml.includes("1 started"), "job renderer must include per-target assignment state");
-const artifactsHtml = renderJobArtifacts({
+const artifactsFixture = {
   id: "job-1",
   rendered_artifacts: [
     {
@@ -999,7 +1066,8 @@ const artifactsHtml = renderJobArtifacts({
       content_bytes: [115, 101, 99, 114, 101, 116],
     },
   ],
-});
+};
+const artifactsHtml = renderJobArtifacts(artifactsFixture);
 assert(artifactsHtml.includes("artifact-1"), "artifact renderer must include artifact id");
 assert(artifactsHtml.includes("aaaaaaaaaaaa"), "artifact renderer must include checksum prefix");
 assert(artifactsHtml.includes("Open"), "artifact renderer must include retrieval action");
@@ -1063,7 +1131,7 @@ assert(approvalsHtml.includes("job-approval-1"), "approval queue must include jo
 assert(approvalsHtml.includes("agent-1:queued"), "approval queue must include target snapshot summary");
 assert(approvalsHtml.includes("Approve"), "approval queue must expose approve action");
 assert(approvalsHtml.includes("Reject"), "approval queue must expose reject action");
-const remediationHtml = renderRemediations([
+const remediationFixture = [
   {
     id: "rem-1",
     policy_id: "nginx-running",
@@ -1073,6 +1141,8 @@ const remediationHtml = renderRemediations([
     status: "proposed",
     risk_summary: "drifted policy requires approved remediation",
     job_id: null,
+    verification_job_id: "verification-123",
+    origin_drift_report_id: "42",
     lifecycle_source: "persisted",
     legacy_state: "legacy_unverified",
     verification_assignment_status: "failed",
@@ -1081,15 +1151,21 @@ const remediationHtml = renderRemediations([
     runbook_document: "kind: Runbook\n# secret-value-should-not-leak",
     command_output: "secret-value-should-not-leak",
   },
-], "rem-1");
+];
+const remediationHtml = renderRemediations(remediationFixture, "rem-1");
 assert(remediationHtml.includes("rem-1") || remediationHtml.includes("nginx-running"), "remediation list must render metadata");
 assert(remediationHtml.includes("selected"), "remediation list must mark selected row");
 assert(remediationHtml.includes("runbooks/remediate.yml"), "remediation list must render runbook ref");
 assert(remediationHtml.includes("legacy_unverified"), "remediation list must distinguish legacy unverified rows");
 assert(remediationHtml.includes("verification failed"), "remediation list must distinguish verification failure");
+assert(remediationHtml.includes("verification-123"), "remediation list must identify its verification job");
+assert(remediationHtml.includes("42"), "remediation list must identify its original drift report");
+const pendingVerificationHtml = renderRemediations([{ id: "rem-2", job_id: "job-2", verification_job_id: "verify-2", origin_drift_report_id: "43", status: "succeeded_pending_verify", lifecycle_source: "persisted" }]);
+assert(pendingVerificationHtml.includes("job job-2") && pendingVerificationHtml.includes("verification job verify-2"), "execution and verification job IDs must remain distinct");
+assert(pendingVerificationHtml.includes("verification status unavailable"), "a known verification job with missing status must not be described as unscheduled");
 assert(!remediationHtml.includes("kind: Runbook"), "remediation list must not render raw runbook body");
 assert(!remediationHtml.includes("secret-value-should-not-leak"), "remediation list must not render secret marker");
-const remediationResult = renderRemediationActionResult({
+const remediationResultFixture = {
   remediation: {
     id: "rem-1",
     policy_id: "nginx-running",
@@ -1101,7 +1177,8 @@ const remediationResult = renderRemediationActionResult({
   },
   approval: { id: "approval-1", status: "approved" },
   assignment_count: 1,
-});
+};
+const remediationResult = renderRemediationActionResult(remediationResultFixture);
 assert(remediationResult.includes("remediation_id=rem-1"), "remediation action result must include id");
 assert(remediationResult.includes("approval_id=approval-1"), "remediation action result must include approval id");
 assert(!remediationResult.includes("kind: Runbook"), "remediation action result must not render raw runbook body");
@@ -1133,8 +1210,9 @@ try {
   invalidTokenScopeFailed = true;
 }
 assert(invalidTokenScopeFailed, "token request must reject invalid max uses");
+const createdTokenFixture = { id: "et-1", token: "enroll-secret", expires_in_seconds: 900 };
 const tokenSecretText = renderCreatedEnrollmentToken(
-  { id: "et-1", token: "enroll-secret", expires_in_seconds: 900 },
+  createdTokenFixture,
   "https://fleet.example.com",
   "prod-web-01",
 );
@@ -1154,11 +1232,11 @@ const tokenListHtml = renderEnrollmentTokens([
 assert(tokenListHtml.includes("role=web"), "token summary must include label scope");
 assert(!tokenListHtml.includes("enroll-secret"), "token summary must never include the raw token");
 assert(
-  formatApiError("/api/agents", 401).includes("admin token"),
+  formatApiError("/api/agents", 401).includes("Sign in again"),
   "forbidden renderer must guide operator toward authorization",
 );
 assert(
-  formatApiError("/api/agents/agent-1/revoke-key", 403).includes("permissions"),
+  formatApiError("/api/agents/agent-1/revoke-key", 403).includes("permission"),
   "forbidden renderer must tell operator to check permissions",
 );
 assert(formatApiError("/api/jobs/job-missing", 404).includes("not found"), "404 errors must be explicit");
@@ -1346,7 +1424,7 @@ const approvalPendingOutput = renderJobOutputStatus(
 );
 assert(isApprovalPendingJob({ status: "pending_approval" }), "approval pending jobs must be detected");
 assert(
-  approvalPendingOutput.includes("Open Approvals and approve or reject this job"),
+  approvalPendingOutput.includes("Use the Approvals section in Run or Runbooks"),
   "approval pending output must point to approval action",
 );
 assert(

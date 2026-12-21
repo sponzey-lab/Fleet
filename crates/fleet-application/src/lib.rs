@@ -1,3 +1,35 @@
+pub mod admin_approval;
+pub mod admin_cancel;
+mod admin_catalog;
+pub mod admin_remediation;
+pub use admin_catalog::{
+    AdminCatalogJobRepository, AuthorizedCatalogJobError, CreateAuthorizedCatalogRunbookJob,
+};
+pub mod admin_identity;
+pub mod assignment_recovery;
+pub mod catalog_execution;
+mod command_job;
+mod structured_job;
+pub use command_job::{
+    AdminCommandCommitError, AdminCommandJobRepository, AdminJobCommitError,
+    CommandCreationMetadata, CreateAuthorizedCommandJob, CreateAuthorizedCommandJobError,
+    JobCreationMetadata, PreparedCommandJob,
+};
+pub use structured_job::{
+    AdminStructuredJobError, AdminStructuredJobRepository, AuthorizedJobCreationOutput,
+    CreateAuthorizedStructuredJob, PreparedStructuredJob, PreparedStructuredTask,
+};
+pub mod delivery;
+pub mod output_read;
+pub mod secret_preparation;
+pub mod secret_report_policy;
+pub mod storage_admission;
+pub mod storage_observation;
+pub mod storage_status;
+pub use delivery::{
+    ControllerDeliveryIdentity, ControllerDeliveryIdentityRepository, RotateControllerStoreEpoch,
+};
+
 use fleet_domain::{
     Agent, AgentCapabilitySnapshot, AgentError, AgentId, AgentLabel, AgentStatus, ApprovalId,
     ApprovalRequest, ApprovalStatus, ArtifactChecksum, ArtifactId, ArtifactRetentionClass,
@@ -210,6 +242,12 @@ pub struct CatalogDocumentRecord {
 pub trait CatalogQueryRepository {
     type Error;
 
+    /// Reads one durable operation without fetching Git or changing its lifecycle.
+    fn find_catalog_sync_operation_status(
+        &self,
+        operation_id: &CatalogSyncOperationId,
+    ) -> Result<Option<CatalogSyncOperation>, Self::Error>;
+
     fn list_catalog_sources_after(
         &self,
         after: Option<&CatalogSourceId>,
@@ -358,6 +396,29 @@ impl GetCatalogDocumentDetail {
         R: CatalogQueryRepository,
     {
         repository.find_catalog_document_detail(source_id, commit, path)
+    }
+}
+
+/// Reads one operation only within its requested source and operation identity.
+/// A missing operation or mismatched binding returns `None`; repository errors
+/// propagate without being mistaken for absence.
+pub struct GetCatalogSyncOperation;
+
+impl GetCatalogSyncOperation {
+    pub fn execute<R>(
+        repository: &R,
+        source_id: &CatalogSourceId,
+        operation_id: &CatalogSyncOperationId,
+    ) -> Result<Option<CatalogSyncOperation>, R::Error>
+    where
+        R: CatalogQueryRepository,
+    {
+        repository
+            .find_catalog_sync_operation_status(operation_id)
+            .map(|operation| {
+                operation
+                    .filter(|value| value.source_id() == source_id && value.id() == operation_id)
+            })
     }
 }
 
@@ -1104,10 +1165,32 @@ mod catalog_application_tests {
         revisions: Vec<CatalogRevision>,
         documents: Vec<CatalogDocumentRecord>,
         requested_limits: RefCell<Vec<usize>>,
+        operations: Vec<CatalogSyncOperation>,
+        operation_reads: Cell<usize>,
+        operation_error: Option<&'static str>,
+        operation_override: Option<CatalogSyncOperation>,
     }
 
     impl CatalogQueryRepository for FakeCatalogQueryRepository {
-        type Error = Infallible;
+        type Error = &'static str;
+
+        fn find_catalog_sync_operation_status(
+            &self,
+            operation_id: &CatalogSyncOperationId,
+        ) -> Result<Option<CatalogSyncOperation>, Self::Error> {
+            self.operation_reads.set(self.operation_reads.get() + 1);
+            if let Some(error) = self.operation_error {
+                return Err(error);
+            }
+            if let Some(operation) = &self.operation_override {
+                return Ok(Some(operation.clone()));
+            }
+            Ok(self
+                .operations
+                .iter()
+                .find(|operation| operation.id() == operation_id)
+                .cloned())
+        }
 
         fn list_catalog_sources_after(
             &self,
@@ -1602,6 +1685,78 @@ mod catalog_application_tests {
     }
 
     #[test]
+    fn catalog_sync_operation_read_preserves_canonical_states_and_identity_scope() {
+        let source = CatalogSourceId::new("catalog-a").unwrap();
+        let other = CatalogSourceId::new("catalog-b").unwrap();
+        let commit = CatalogCommitId::new("a".repeat(40)).unwrap();
+        let states = [
+            CatalogSyncOperationState::InProgress,
+            CatalogSyncOperationState::Completed,
+            CatalogSyncOperationState::Failed(CatalogSyncFailure::FetchFailed),
+            CatalogSyncOperationState::Cancelled,
+        ];
+        let mut repository = FakeCatalogQueryRepository::default();
+        for (index, state) in states.into_iter().enumerate() {
+            repository.operations.push(
+                CatalogSyncOperation::restore(
+                    CatalogSyncOperationId::new(format!("sync-{index}")).unwrap(),
+                    source.clone(),
+                    Some(commit.clone()),
+                    state,
+                )
+                .unwrap(),
+            );
+        }
+        let before = repository.operations.clone();
+        for operation in &before {
+            assert_eq!(
+                GetCatalogSyncOperation::execute(&repository, &source, operation.id())
+                    .unwrap()
+                    .as_ref(),
+                Some(operation)
+            );
+        }
+        let missing = CatalogSyncOperationId::new("missing").unwrap();
+        assert!(
+            GetCatalogSyncOperation::execute(&repository, &other, before[0].id())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            GetCatalogSyncOperation::execute(&repository, &source, &missing)
+                .unwrap()
+                .is_none()
+        );
+        repository.operation_override = Some(before[0].clone());
+        assert!(
+            GetCatalogSyncOperation::execute(&repository, &source, &missing)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(repository.operation_reads.get(), 7);
+        assert_eq!(repository.operations, before);
+        assert!(repository.sources.is_empty());
+        assert!(repository.requested_limits.borrow().is_empty());
+    }
+
+    #[test]
+    fn catalog_sync_operation_read_does_not_hide_repository_failure_as_not_found() {
+        let repository = FakeCatalogQueryRepository {
+            operation_error: Some("injected read failure"),
+            ..Default::default()
+        };
+        assert_eq!(
+            GetCatalogSyncOperation::execute(
+                &repository,
+                &CatalogSourceId::new("catalog-a").unwrap(),
+                &CatalogSyncOperationId::new("sync-a").unwrap()
+            ),
+            Err("injected read failure")
+        );
+        assert_eq!(repository.operation_reads.get(), 1);
+    }
+
+    #[test]
     fn one_thousand_catalog_sources_are_read_in_ten_bounded_cursor_queries() {
         let repository = FakeCatalogQueryRepository {
             sources: (0..1_000)
@@ -1968,18 +2123,21 @@ impl SecretProvider for DisabledSecretProvider {
     }
 }
 
+/// An owned resolved value with wipe-on-drop storage and redacted diagnostics.
+/// This does not erase independent copies or operating-system buffers.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ResolvedSecret {
-    value: String,
+    value: zeroize::Zeroizing<String>,
 }
 
 impl ResolvedSecret {
     pub fn new(value: impl Into<String>) -> Self {
         Self {
-            value: value.into(),
+            value: zeroize::Zeroizing::new(value.into()),
         }
     }
 
+    /// Borrows only for rendering; reports/logs must not serialize this value.
     pub fn expose_secret_for_rendering(&self) -> &str {
         &self.value
     }
@@ -2203,6 +2361,18 @@ pub trait CommandJobRepository:
 pub trait DriftCheckJobRepository:
     TaskAssignmentRepository + ApprovalRepository<Error = <Self as TaskAssignmentRepository>::Error>
 {
+    /// Atomically persists a new trusted Job, assignments and provenance, checking
+    /// retained local capacity before effects and immediately before commit.
+    /// No sequential or unguarded fallback is allowed at this new-work boundary.
+    fn commit_new_drift_check_job(
+        &mut self,
+        job: Job,
+        task: &DriftCheckTask,
+        assignments: &[TaskEnvelope],
+        provenance: Option<&DriftJobProvenance>,
+        storage: &dyn storage_admission::NewWorkStorageCheck,
+    ) -> Result<(), storage_admission::NewJobCommitError<<Self as TaskAssignmentRepository>::Error>>;
+
     fn save_drift_check_job(
         &mut self,
         job: Job,
@@ -2893,6 +3063,18 @@ impl<T> ScheduledDriftRepository for T where
         + ApprovalRepository<Error = <T as PolicyRepository>::Error>
         + DriftCheckJobRepository
 {
+}
+
+fn canonical_task_envelope_time(value: SystemTime) -> Result<SystemTime, fleet_domain::JobError> {
+    // Repositories retain envelope timestamps in whole Unix seconds. Fix the actual
+    // envelope before signing so reloading never changes its authorization input.
+    let seconds = value
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| fleet_domain::JobError::InvalidTaskSigningContext)?
+        .as_secs();
+    std::time::UNIX_EPOCH
+        .checked_add(Duration::from_secs(seconds))
+        .ok_or(fleet_domain::JobError::InvalidTaskSigningContext)
 }
 
 pub trait TaskEnvelopeSigner {
@@ -4006,6 +4188,8 @@ pub trait RemediationRequestRepository {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemediationExecutionPersistenceInput {
     pub task_id: String,
+    pub job_id: String,
+    pub agent_id: String,
     pub assignment_status: String,
     pub assignment_last_error: Option<String>,
     pub occurred_at: SystemTime,
@@ -4050,6 +4234,18 @@ pub trait RemediationVerificationJobRepository:
     RemediationRequestRepository
     + PolicyRepository<Error = <Self as RemediationRequestRepository>::Error>
 {
+    /// Commits only a new verification bundle after retained-capacity checks
+    /// before effects and commit. An existing correlation is a read and must
+    /// return without invoking this new-work check.
+    fn commit_new_remediation_verification_job(
+        &mut self,
+        input: RemediationVerificationJobPersistenceInput,
+        storage: &dyn storage_admission::NewWorkStorageCheck,
+    ) -> Result<
+        RemediationVerificationJobSave,
+        storage_admission::NewJobCommitError<<Self as RemediationRequestRepository>::Error>,
+    >;
+
     fn find_remediation_verification_job(
         &self,
         remediation_id: &str,
@@ -4073,15 +4269,79 @@ pub trait RemediationVerificationRecoveryRepository {
         &self,
         limit: usize,
     ) -> Result<Vec<RemediationRequestRecord>, Self::Error>;
+
+    /// Read the next bounded page in persisted (created_at, id) order. The
+    /// position grants no execution authority and is not a durable claim.
+    fn list_pending_remediation_verification_recovery_after(
+        &self,
+        after: Option<&RemediationVerificationRecoveryPosition>,
+        limit: usize,
+    ) -> Result<Vec<RemediationRequestRecord>, Self::Error>;
 }
 
-/// The hard upper bound for one controller-start recovery pass.
+/// Process-local continuation derived only from a persisted recovery record.
+/// Restarting/wrapping re-reads preserved rows; it does not replay execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemediationVerificationRecoveryPosition {
+    pub created_at: SystemTime,
+    pub id: String,
+}
+
+/// Identifies a persisted verification result and evidence pair awaiting remediation resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemediationVerificationResolutionCandidate {
+    pub verification_job_id: String,
+    pub verification_task_id: String,
+}
+
+/// Selects restart-recovery candidates whose successful final and correlated compliant evidence
+/// are both already durable. The resolution use case must revalidate each candidate.
+pub trait RemediationVerificationResolutionRecoveryRepository {
+    type Error;
+
+    fn list_pending_remediation_verification_resolutions(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<RemediationVerificationResolutionCandidate>, Self::Error>;
+}
+
+/// Selects the bounded durable resolution backlog before the controller accepts traffic.
+pub struct ListPendingRemediationVerificationResolutions;
+
+impl ListPendingRemediationVerificationResolutions {
+    pub fn execute<R>(
+        repo: &R,
+        limit: usize,
+    ) -> Result<Vec<RemediationVerificationResolutionCandidate>, R::Error>
+    where
+        R: RemediationVerificationResolutionRecoveryRepository,
+    {
+        repo.list_pending_remediation_verification_resolutions(
+            limit.clamp(1, MAX_REMEDIATION_VERIFICATION_RECOVERY_BATCH),
+        )
+    }
+}
+
+/// The hard upper bound for one startup or periodic recovery pass.
 pub const MAX_REMEDIATION_VERIFICATION_RECOVERY_BATCH: usize = 100;
 
 /// Selects the bounded durable backlog that a controller may reconcile before listener readiness.
 pub struct ListPendingRemediationVerificationRecovery;
 
 impl ListPendingRemediationVerificationRecovery {
+    pub fn execute_after<R>(
+        repo: &R,
+        after: Option<&RemediationVerificationRecoveryPosition>,
+        limit: usize,
+    ) -> Result<Vec<RemediationRequestRecord>, R::Error>
+    where
+        R: RemediationVerificationRecoveryRepository,
+    {
+        repo.list_pending_remediation_verification_recovery_after(
+            after,
+            limit.clamp(1, MAX_REMEDIATION_VERIFICATION_RECOVERY_BATCH),
+        )
+    }
     pub fn execute<R>(repo: &R, limit: usize) -> Result<Vec<RemediationRequestRecord>, R::Error>
     where
         R: RemediationVerificationRecoveryRepository,
@@ -4117,6 +4377,7 @@ pub enum CreateRemediationVerificationJobError<RepoError, SignError> {
     Domain(JobError),
     Agent(AgentError),
     Repository(RepoError),
+    Storage(storage_admission::StorageAdmissionError),
     Sign(SignError),
 }
 
@@ -4136,6 +4397,7 @@ where
             Self::Domain(error) => Display::fmt(error, formatter),
             Self::Agent(error) => Display::fmt(error, formatter),
             Self::Repository(error) => write!(formatter, "repository error: {error}"),
+            Self::Storage(error) => Display::fmt(error, formatter),
             Self::Sign(error) => write!(formatter, "sign error: {error}"),
         }
     }
@@ -4165,6 +4427,7 @@ impl CreateRemediationVerificationJob {
         repo: &mut R,
         signer: &mut S,
         input: CreateRemediationVerificationJobInput,
+        storage: &dyn storage_admission::NewWorkStorageCheck,
     ) -> CreateRemediationVerificationJobResult<R, S>
     where
         R: RemediationVerificationJobRepository,
@@ -4232,26 +4495,31 @@ impl CreateRemediationVerificationJob {
             agent_id: AgentId::new(record.agent_id.clone())
                 .map_err(CreateRemediationVerificationJobError::Agent)?,
         };
-        let payload_hash = drift_check_payload_hash(&task, &target, 0);
-        let signature = signer
-            .sign(&payload_hash)
-            .map_err(CreateRemediationVerificationJobError::Sign)?;
-        let assignment = TaskEnvelope {
+        let mut assignment = TaskEnvelope {
             job_id: JobId::new(input.verification_job_id.clone())
                 .map_err(CreateRemediationVerificationJobError::Domain)?,
             task_id: TaskId::new(format!("{}-task-0", input.verification_job_id))
                 .map_err(CreateRemediationVerificationJobError::Domain)?,
             target_agent_id: target.agent_id.clone(),
-            issued_at: input.issued_at,
-            expires_at: TaskExpiry::new(input.expires_at),
-            nonce: TaskNonce::new(format!("{}-0", input.nonce_prefix))
+            issued_at: canonical_task_envelope_time(input.issued_at)
                 .map_err(CreateRemediationVerificationJobError::Domain)?,
-            payload_hash,
-            signature: Some(
-                TaskSignature::new(signature)
+            expires_at: TaskExpiry::new(
+                canonical_task_envelope_time(input.expires_at)
                     .map_err(CreateRemediationVerificationJobError::Domain)?,
             ),
+            nonce: TaskNonce::new(format!("{}-0", input.nonce_prefix))
+                .map_err(CreateRemediationVerificationJobError::Domain)?,
+            payload_hash: String::new(),
+            signature: None,
         };
+        assignment.payload_hash = fleet_domain::task_signing_payload(&assignment, (&task).into())
+            .map_err(CreateRemediationVerificationJobError::Domain)?;
+        let signature = signer
+            .sign(&assignment.payload_hash)
+            .map_err(CreateRemediationVerificationJobError::Sign)?;
+        assignment.signature = Some(
+            TaskSignature::new(signature).map_err(CreateRemediationVerificationJobError::Domain)?,
+        );
         let provenance = DriftJobProvenance::remediation_verification(
             record.policy_id.clone(),
             expected_policy_version,
@@ -4272,15 +4540,25 @@ impl CreateRemediationVerificationJob {
             occurred_at: input.issued_at,
         };
         let saved = repo
-            .save_remediation_verification_job(RemediationVerificationJobPersistenceInput {
-                remediation_id: record.id,
-                job,
-                task,
-                assignment: assignment.clone(),
-                provenance,
-                audit,
-            })
-            .map_err(CreateRemediationVerificationJobError::Repository)?;
+            .commit_new_remediation_verification_job(
+                RemediationVerificationJobPersistenceInput {
+                    remediation_id: record.id,
+                    job,
+                    task,
+                    assignment: assignment.clone(),
+                    provenance,
+                    audit,
+                },
+                storage,
+            )
+            .map_err(|error| match error {
+                storage_admission::NewJobCommitError::Storage(error) => {
+                    CreateRemediationVerificationJobError::Storage(error)
+                }
+                storage_admission::NewJobCommitError::Repository(error) => {
+                    CreateRemediationVerificationJobError::Repository(error)
+                }
+            })?;
 
         Ok(CreateRemediationVerificationJobOutput {
             job_id: saved.job_id,
@@ -4548,6 +4826,7 @@ pub enum PolicyUseCaseError<RepoError, AuditError> {
 pub enum RunDueScheduledDriftError<RepoError, AuditError, SignError> {
     Domain(String),
     Repository(RepoError),
+    Storage(storage_admission::StorageAdmissionError),
     Audit(AuditError),
     Sign(SignError),
 }
@@ -4565,6 +4844,7 @@ where
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Domain(error) => write!(formatter, "{error}"),
+            Self::Storage(error) => Display::fmt(error, formatter),
             Self::Repository(error) => write!(formatter, "repository error: {error}"),
             Self::Audit(error) => write!(formatter, "audit error: {error}"),
             Self::Sign(error) => write!(formatter, "sign error: {error}"),
@@ -4886,12 +5166,16 @@ impl RunDueScheduledDrift {
         audit: &mut A,
         signer: &mut S,
         input: RunDueScheduledDriftInput,
+        storage: &dyn storage_admission::NewWorkStorageCheck,
     ) -> RunDueScheduledDriftResult<<R as PolicyRepository>::Error, A::Error, S::Error>
     where
         R: ScheduledDriftRepository,
         A: AuditWriter,
         S: TaskEnvelopeSigner,
     {
+        storage
+            .check_new_work()
+            .map_err(RunDueScheduledDriftError::Storage)?;
         let schedules = repo
             .due_scheduled_drift_checks(input.now, input.limit)
             .map_err(RunDueScheduledDriftError::Repository)?;
@@ -4983,6 +5267,7 @@ impl RunDueScheduledDrift {
                     approval_request_id: format!("approval-{job_id}"),
                     approval_expires_at: input.now + input.job_expires_in,
                 },
+                storage,
             )
             .map_err(map_scheduled_drift_job_error)?;
             repo.record_scheduled_drift_check(&schedule.policy_id, &schedule.agent_id, input.now)
@@ -5005,6 +5290,7 @@ fn map_scheduled_drift_job_error<RepoError, AuditError, SignError>(
     error: CreateDriftCheckJobError<RepoError, AuditError, SignError>,
 ) -> RunDueScheduledDriftError<RepoError, AuditError, SignError> {
     match error {
+        CreateDriftCheckJobError::Storage(error) => RunDueScheduledDriftError::Storage(error),
         CreateDriftCheckJobError::Domain(error) => {
             RunDueScheduledDriftError::Domain(error.to_string())
         }
@@ -5073,26 +5359,23 @@ pub struct CreateRemediationRequestProposal;
 pub struct PersistVerifiedDriftProposal;
 
 impl PersistVerifiedDriftProposal {
-    pub fn execute<R>(
-        repo: &mut R,
+    /// Validates a candidate and prepares its report/proposal/audit records without I/O.
+    pub fn prepare(
         input: PersistVerifiedDriftProposalUseCaseInput,
-    ) -> Result<PersistVerifiedDriftProposalOutput, PolicyUseCaseError<R::Error, R::Error>>
-    where
-        R: VerifiedDriftProposalRepository,
-    {
+    ) -> Result<PersistVerifiedDriftProposalInput, String> {
         VerifiedDriftEvidence::validate_remediation_candidate(
             &input.report,
             &input.provenance,
             &input.policy,
         )
-        .map_err(|error| PolicyUseCaseError::Domain(format!("{error:?}")))?;
+        .map_err(|error| format!("{error:?}"))?;
         let request = RemediationRequest::propose_from_drift(
             input.remediation_id,
             &input.policy,
             input.agent_id.clone(),
             &input.report,
         )
-        .map_err(|error| PolicyUseCaseError::Domain(format!("{error:?}")))?;
+        .map_err(|error| format!("{error:?}"))?;
         let remediation = RemediationRequestRecord {
             id: request.id.clone(),
             policy_id: request.policy_id.clone(),
@@ -5134,7 +5417,7 @@ impl PersistVerifiedDriftProposal {
             )),
             occurred_at: input.requested_at,
         };
-        repo.save_verified_drift_proposal(PersistVerifiedDriftProposalInput {
+        Ok(PersistVerifiedDriftProposalInput {
             agent_id: input.agent_id,
             report: input.report,
             provenance: input.provenance,
@@ -5143,7 +5426,18 @@ impl PersistVerifiedDriftProposal {
             proposal_audit,
             checked_at: input.requested_at,
         })
-        .map_err(PolicyUseCaseError::Repository)
+    }
+
+    pub fn execute<R>(
+        repo: &mut R,
+        input: PersistVerifiedDriftProposalUseCaseInput,
+    ) -> Result<PersistVerifiedDriftProposalOutput, PolicyUseCaseError<R::Error, R::Error>>
+    where
+        R: VerifiedDriftProposalRepository,
+    {
+        let prepared = Self::prepare(input).map_err(PolicyUseCaseError::Domain)?;
+        repo.save_verified_drift_proposal(prepared)
+            .map_err(PolicyUseCaseError::Repository)
     }
 }
 
@@ -5651,9 +5945,6 @@ pub struct ResolveRemediationVerificationEvidenceInput {
     pub policy_version: u32,
     pub status: DriftStatus,
     pub checked_at: SystemTime,
-    /// Terminal completion time of the remediation execution Job, not the
-    /// verification Job that emits this evidence.
-    pub remediation_execution_completed_at: SystemTime,
     pub actor: String,
 }
 
@@ -5672,7 +5963,7 @@ pub trait RemediationVerificationResolutionRepository:
     ) -> Result<RemediationRequestRecord, <Self as RemediationRequestRepository>::Error>;
 }
 
-/// Resolves only an evidence record that is fresh, compliant, and bound to the verification job.
+/// Resolves only compliant evidence bound to the persisted verification job.
 pub struct ResolveRemediationVerificationEvidence;
 
 impl ResolveRemediationVerificationEvidence {
@@ -5688,9 +5979,7 @@ impl ResolveRemediationVerificationEvidence {
         R: RemediationVerificationResolutionRepository,
         A: AuditWriter,
     {
-        if input.status != DriftStatus::Compliant
-            || input.checked_at <= input.remediation_execution_completed_at
-        {
+        if input.status != DriftStatus::Compliant {
             return Ok(None);
         }
         let Some(record) = repo
@@ -5722,6 +6011,9 @@ impl ResolveRemediationVerificationEvidence {
             )
             .is_err()
         {
+            return Ok(None);
+        }
+        if request.status == RemediationStatus::Resolved {
             return Ok(None);
         }
         request
@@ -5970,24 +6262,30 @@ where
 
     let mut envelopes = Vec::with_capacity(targets.len());
     for (index, target) in targets.iter().enumerate() {
-        let payload_hash = runbook_payload_hash(&task, target, index);
-        let signature = signer
-            .sign(&payload_hash)
-            .map_err(BuildSignedRunbookJobError::Sign)?;
-        envelopes.push(TaskEnvelope {
+        let mut envelope = TaskEnvelope {
             job_id: JobId::new(input.job_id.clone()).map_err(BuildSignedRunbookJobError::Domain)?,
             task_id: TaskId::new(format!("{}-task-{index}", input.job_id))
                 .map_err(BuildSignedRunbookJobError::Domain)?,
             target_agent_id: target.agent_id.clone(),
-            issued_at: input.issued_at,
-            expires_at: TaskExpiry::new(input.expires_at),
+            issued_at: canonical_task_envelope_time(input.issued_at)
+                .map_err(BuildSignedRunbookJobError::Domain)?,
+            expires_at: TaskExpiry::new(
+                canonical_task_envelope_time(input.expires_at)
+                    .map_err(BuildSignedRunbookJobError::Domain)?,
+            ),
             nonce: TaskNonce::new(format!("{}-{index}", input.nonce_prefix))
                 .map_err(BuildSignedRunbookJobError::Domain)?,
-            payload_hash,
-            signature: Some(
-                TaskSignature::new(signature).map_err(BuildSignedRunbookJobError::Domain)?,
-            ),
-        });
+            payload_hash: String::new(),
+            signature: None,
+        };
+        envelope.payload_hash = fleet_domain::task_signing_payload(&envelope, (&task).into())
+            .map_err(BuildSignedRunbookJobError::Domain)?;
+        let signature = signer
+            .sign(&envelope.payload_hash)
+            .map_err(BuildSignedRunbookJobError::Sign)?;
+        envelope.signature =
+            Some(TaskSignature::new(signature).map_err(BuildSignedRunbookJobError::Domain)?);
+        envelopes.push(envelope);
     }
 
     Ok(SignedRunbookJob {
@@ -6075,108 +6373,29 @@ impl CreateCommandJob {
         A: AuditWriter,
         S: TaskEnvelopeSigner,
     {
-        if input.target_agent_ids.is_empty() {
-            return Err(CreateCommandJobError::NoTargets);
-        }
-
-        let task = CommandTask::new(input.program, input.args, input.timeout)
-            .map_err(CreateCommandJobError::Domain)?;
-        let task_kind = TaskKind::Command(task.clone());
-        let approval_requirement =
-            approval_requirement_for_task(&task_kind, input.target_agent_ids.len());
-        let mut job = Job::new(
-            JobId::new(input.job_id.clone()).map_err(CreateCommandJobError::Domain)?,
-            task.risk(),
+        let command_job::CommandJobParts {
+            job,
+            task,
+            targets,
+            envelopes,
             approval_requirement,
-            input.timeout,
-        );
-        if approval_requirement == fleet_domain::ApprovalRequirement::NotRequired {
-            job.queue(false).map_err(CreateCommandJobError::Domain)?;
-        }
-
-        let targets = input
-            .target_agent_ids
-            .iter()
-            .map(|id| {
-                AgentId::new(id.clone())
-                    .map(|agent_id| JobTarget { agent_id })
-                    .map_err(CreateCommandJobError::Agent)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let mut envelopes = Vec::with_capacity(targets.len());
-        for (index, target) in targets.iter().enumerate() {
-            let payload_hash = command_payload_hash(&task, target, index);
-            let signature = signer
-                .sign(&payload_hash)
-                .map_err(CreateCommandJobError::Sign)?;
-            envelopes.push(TaskEnvelope {
-                job_id: JobId::new(input.job_id.clone()).map_err(CreateCommandJobError::Domain)?,
-                task_id: TaskId::new(format!("{}-task-{index}", input.job_id))
-                    .map_err(CreateCommandJobError::Domain)?,
-                target_agent_id: target.agent_id.clone(),
-                issued_at: input.issued_at,
-                expires_at: TaskExpiry::new(input.expires_at),
-                nonce: TaskNonce::new(format!("{}-{index}", input.nonce_prefix))
-                    .map_err(CreateCommandJobError::Domain)?,
-                payload_hash,
-                signature: Some(
-                    TaskSignature::new(signature).map_err(CreateCommandJobError::Domain)?,
-                ),
-            });
-        }
+        } = command_job::prepare_parts::<<R as TaskAssignmentRepository>::Error, A::Error, S>(
+            &input, signer,
+        )?;
 
         repo.save_command_job_with_assignments(job, &task, &envelopes)
             .map_err(CreateCommandJobError::Repository)?;
-        let approval_request =
-            if approval_requirement != fleet_domain::ApprovalRequirement::NotRequired {
-                let approval = ApprovalRequest::new(
-                    ApprovalId::new(input.approval_request_id.clone())
-                        .map_err(CreateCommandJobError::Domain)?,
-                    JobId::new(input.job_id.clone()).map_err(CreateCommandJobError::Domain)?,
-                    input.confirmed_by.clone(),
-                    "high-risk command requires manual approval",
-                    input.approval_expires_at,
-                    input.issued_at,
-                )
-                .map_err(CreateCommandJobError::Domain)?;
-                let record = approval_request_to_record(&approval);
-                repo.insert_approval_request(record.clone())
-                    .map_err(CreateCommandJobError::Repository)?;
-                audit
-                    .write(AuditEvent {
-                        category: AuditCategory::Approval,
-                        action: "approval_requested".to_owned(),
-                        actor: AuditActor::new(input.confirmed_by.clone()),
-                        target: AuditTarget::new(input.job_id.clone()),
-                        value: AuditValue::Plain(format!(
-                            "approval_id={},reason={},confirmed_high_risk={},target_count={}",
-                            record.id,
-                            record.reason,
-                            input.confirmed_high_risk,
-                            targets.len()
-                        )),
-                        occurred_at: input.issued_at,
-                    })
-                    .map_err(CreateCommandJobError::Audit)?;
-                Some(record)
-            } else {
-                None
-            };
+        let approval_request = command_job::prepare_approval(&input, approval_requirement)
+            .map_err(CreateCommandJobError::Domain)?;
+        if let Some(record) = &approval_request {
+            repo.insert_approval_request(record.clone())
+                .map_err(CreateCommandJobError::Repository)?;
+            audit
+                .write(command_job::approval_audit(&input, record, targets.len()))
+                .map_err(CreateCommandJobError::Audit)?;
+        }
         audit
-            .write(AuditEvent {
-                category: AuditCategory::Job,
-                action: "job_created".to_owned(),
-                actor: AuditActor::new(input.confirmed_by.clone()),
-                target: AuditTarget::new(input.job_id),
-                value: AuditValue::Plain(format!(
-                    "confirmed_high_risk={},confirmed_by={},target_count={}",
-                    input.confirmed_high_risk,
-                    input.confirmed_by,
-                    targets.len()
-                )),
-                occurred_at: input.issued_at,
-            })
+            .write(command_job::creation_audit(&input, targets.len()))
             .map_err(CreateCommandJobError::Audit)?;
 
         Ok(CreateCommandJobOutput {
@@ -6186,15 +6405,6 @@ impl CreateCommandJob {
             approval_request,
         })
     }
-}
-
-fn command_payload_hash(task: &CommandTask, target: &JobTarget, index: usize) -> String {
-    format!(
-        "command:{index}:{}:{}:{}",
-        target.agent_id.as_str(),
-        task.program(),
-        task.args().join("\u{1f}")
-    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6226,6 +6436,7 @@ pub enum CreateDriftCheckJobError<RepoError, AuditError, SignError> {
     Agent(AgentError),
     NoTargets,
     Repository(RepoError),
+    Storage(storage_admission::StorageAdmissionError),
     Audit(AuditError),
     Sign(SignError),
 }
@@ -6251,6 +6462,7 @@ where
             Self::Domain(error) => write!(formatter, "{error}"),
             Self::Agent(error) => write!(formatter, "{error}"),
             Self::NoTargets => write!(formatter, "drift check job requires at least one target"),
+            Self::Storage(error) => Display::fmt(error, formatter),
             Self::Repository(error) => write!(formatter, "repository error: {error}"),
             Self::Audit(error) => write!(formatter, "audit error: {error}"),
             Self::Sign(error) => write!(formatter, "sign error: {error}"),
@@ -6266,118 +6478,47 @@ impl CreateDriftCheckJob {
         audit: &mut A,
         signer: &mut S,
         input: CreateDriftCheckJobInput,
+        storage: &dyn storage_admission::NewWorkStorageCheck,
     ) -> CreateDriftCheckJobResult<R, A, S>
     where
         R: DriftCheckJobRepository,
         A: AuditWriter,
         S: TaskEnvelopeSigner,
     {
-        if input.target_agent_ids.is_empty() {
-            return Err(CreateDriftCheckJobError::NoTargets);
-        }
-
-        let task = DriftCheckTask::new(input.policy_document, input.timeout)
-            .map_err(CreateDriftCheckJobError::Domain)?;
-        let task_kind = TaskKind::DriftCheck(task.clone());
-        let approval_requirement =
-            approval_requirement_for_task(&task_kind, input.target_agent_ids.len());
-        let mut job = Job::new(
-            JobId::new(input.job_id.clone()).map_err(CreateDriftCheckJobError::Domain)?,
-            task.risk(),
-            approval_requirement,
-            input.timeout,
-        );
-        if approval_requirement == fleet_domain::ApprovalRequirement::NotRequired {
-            job.queue(false).map_err(CreateDriftCheckJobError::Domain)?;
-        }
-
-        let targets = input
-            .target_agent_ids
-            .iter()
-            .map(|id| {
-                AgentId::new(id.clone())
-                    .map(|agent_id| JobTarget { agent_id })
-                    .map_err(CreateDriftCheckJobError::Agent)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let mut envelopes = Vec::with_capacity(targets.len());
-        for (index, target) in targets.iter().enumerate() {
-            let payload_hash = drift_check_payload_hash(&task, target, index);
-            let signature = signer
-                .sign(&payload_hash)
-                .map_err(CreateDriftCheckJobError::Sign)?;
-            envelopes.push(TaskEnvelope {
-                job_id: JobId::new(input.job_id.clone())
-                    .map_err(CreateDriftCheckJobError::Domain)?,
-                task_id: TaskId::new(format!("{}-task-{index}", input.job_id))
-                    .map_err(CreateDriftCheckJobError::Domain)?,
-                target_agent_id: target.agent_id.clone(),
-                issued_at: input.issued_at,
-                expires_at: TaskExpiry::new(input.expires_at),
-                nonce: TaskNonce::new(format!("{}-{index}", input.nonce_prefix))
-                    .map_err(CreateDriftCheckJobError::Domain)?,
-                payload_hash,
-                signature: Some(
-                    TaskSignature::new(signature).map_err(CreateDriftCheckJobError::Domain)?,
-                ),
-            });
-        }
-
-        repo.save_drift_check_job_with_assignments_and_provenance(
+        let audit_input = structured_job::JobAuditInput::drift(&input);
+        let structured_job::DriftJobParts {
             job,
-            &task,
-            &envelopes,
-            input.provenance.as_ref(),
-        )
-        .map_err(CreateDriftCheckJobError::Repository)?;
-        let approval_request =
-            if approval_requirement != fleet_domain::ApprovalRequirement::NotRequired {
-                let approval = ApprovalRequest::new(
-                    ApprovalId::new(input.approval_request_id.clone())
-                        .map_err(CreateDriftCheckJobError::Domain)?,
-                    JobId::new(input.job_id.clone()).map_err(CreateDriftCheckJobError::Domain)?,
-                    input.created_by.clone(),
-                    "broad drift check requires manual approval",
-                    input.approval_expires_at,
-                    input.issued_at,
-                )
-                .map_err(CreateDriftCheckJobError::Domain)?;
-                let record = approval_request_to_record(&approval);
-                repo.insert_approval_request(record.clone())
-                    .map_err(CreateDriftCheckJobError::Repository)?;
-                audit
-                    .write(AuditEvent {
-                        category: AuditCategory::Approval,
-                        action: "approval_requested".to_owned(),
-                        actor: AuditActor::new(input.created_by.clone()),
-                        target: AuditTarget::new(input.job_id.clone()),
-                        value: AuditValue::Plain(format!(
-                            "approval_id={},reason={},target_count={}",
-                            record.id,
-                            record.reason,
-                            targets.len()
-                        )),
-                        occurred_at: input.issued_at,
-                    })
-                    .map_err(CreateDriftCheckJobError::Audit)?;
-                Some(record)
-            } else {
-                None
-            };
+            task,
+            targets,
+            envelopes,
+            approval_requirement,
+        } = structured_job::prepare_drift_parts::<
+            <R as TaskAssignmentRepository>::Error,
+            A::Error,
+            S,
+        >(&input, signer)?;
+
+        repo.commit_new_drift_check_job(job, &task, &envelopes, input.provenance.as_ref(), storage)
+            .map_err(|error| match error {
+                storage_admission::NewJobCommitError::Storage(error) => {
+                    CreateDriftCheckJobError::Storage(error)
+                }
+                storage_admission::NewJobCommitError::Repository(error) => {
+                    CreateDriftCheckJobError::Repository(error)
+                }
+            })?;
+        let approval_request = audit_input
+            .approval(approval_requirement)
+            .map_err(CreateDriftCheckJobError::Domain)?;
+        if let Some(record) = &approval_request {
+            repo.insert_approval_request(record.clone())
+                .map_err(CreateDriftCheckJobError::Repository)?;
+            audit
+                .write(audit_input.requested_audit(record, targets.len()))
+                .map_err(CreateDriftCheckJobError::Audit)?;
+        }
         audit
-            .write(AuditEvent {
-                category: AuditCategory::Drift,
-                action: "drift_check_job_created".to_owned(),
-                actor: AuditActor::new(input.created_by.clone()),
-                target: AuditTarget::new(input.job_id),
-                value: AuditValue::Plain(format!(
-                    "created_by={},target_count={}",
-                    input.created_by,
-                    targets.len()
-                )),
-                occurred_at: input.issued_at,
-            })
+            .write(audit_input.created_audit(targets.len()))
             .map_err(CreateDriftCheckJobError::Audit)?;
 
         Ok(CreateDriftCheckJobOutput {
@@ -6387,14 +6528,6 @@ impl CreateDriftCheckJob {
             approval_request,
         })
     }
-}
-
-fn drift_check_payload_hash(task: &DriftCheckTask, target: &JobTarget, index: usize) -> String {
-    format!(
-        "drift_check:{index}:{}:{}",
-        target.agent_id.as_str(),
-        task.policy_document()
-    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6474,6 +6607,7 @@ impl CreateRunbookJob {
         A: AuditWriter,
         S: TaskEnvelopeSigner,
     {
+        let audit_input = structured_job::JobAuditInput::runbook(&input);
         let mut signed = build_signed_runbook_job(
             signer,
             BuildSignedRunbookJobInput {
@@ -6496,55 +6630,18 @@ impl CreateRunbookJob {
 
         repo.save_runbook_job_with_assignments(signed.job, &signed.task, &signed.envelopes)
             .map_err(CreateRunbookJobError::Repository)?;
-        let approval_request =
-            if signed.approval_requirement != fleet_domain::ApprovalRequirement::NotRequired {
-                let approval = ApprovalRequest::new(
-                    ApprovalId::new(input.approval_request_id.clone())
-                        .map_err(CreateRunbookJobError::Domain)?,
-                    JobId::new(input.job_id.clone()).map_err(CreateRunbookJobError::Domain)?,
-                    input.confirmed_by.clone(),
-                    "runbook execution requires manual approval",
-                    input.approval_expires_at,
-                    input.issued_at,
-                )
-                .map_err(CreateRunbookJobError::Domain)?;
-                let record = approval_request_to_record(&approval);
-                repo.insert_approval_request(record.clone())
-                    .map_err(CreateRunbookJobError::Repository)?;
-                audit
-                    .write(AuditEvent {
-                        category: AuditCategory::Approval,
-                        action: "approval_requested".to_owned(),
-                        actor: AuditActor::new(input.confirmed_by.clone()),
-                        target: AuditTarget::new(input.job_id.clone()),
-                        value: AuditValue::Plain(format!(
-                            "approval_id={},reason={},confirmed_high_risk={},target_count={}",
-                            record.id,
-                            record.reason,
-                            input.confirmed_high_risk,
-                            signed.targets.len()
-                        )),
-                        occurred_at: input.issued_at,
-                    })
-                    .map_err(CreateRunbookJobError::Audit)?;
-                Some(record)
-            } else {
-                None
-            };
+        let approval_request = audit_input
+            .approval(signed.approval_requirement)
+            .map_err(CreateRunbookJobError::Domain)?;
+        if let Some(record) = &approval_request {
+            repo.insert_approval_request(record.clone())
+                .map_err(CreateRunbookJobError::Repository)?;
+            audit
+                .write(audit_input.requested_audit(record, signed.targets.len()))
+                .map_err(CreateRunbookJobError::Audit)?;
+        }
         audit
-            .write(AuditEvent {
-                category: AuditCategory::Job,
-                action: "runbook_job_created".to_owned(),
-                actor: AuditActor::new(input.confirmed_by.clone()),
-                target: AuditTarget::new(input.job_id),
-                value: AuditValue::Plain(format!(
-                    "confirmed_high_risk={},confirmed_by={},target_count={}",
-                    input.confirmed_high_risk,
-                    input.confirmed_by,
-                    signed.targets.len()
-                )),
-                occurred_at: input.issued_at,
-            })
+            .write(audit_input.created_audit(signed.targets.len()))
             .map_err(CreateRunbookJobError::Audit)?;
 
         Ok(CreateRunbookJobOutput {
@@ -6570,13 +6667,173 @@ fn map_create_runbook_job_error<RepoError, AuditError, SignError>(
     }
 }
 
-/// Input for creating a Runbook Job from one immutable, already activated catalog document.
-///
-/// The runbook body deliberately is not caller supplied. The application reads it from the
+/// Dispatch settings captured with the catalog Job, never patched after creation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CatalogJobCreationStrategy {
+    pub concurrency: std::num::NonZeroU32,
+    pub max_failures: Option<std::num::NonZeroU32>,
+}
+
+impl Default for CatalogJobCreationStrategy {
+    fn default() -> Self {
+        Self {
+            concurrency: std::num::NonZeroU32::MIN,
+            max_failures: None,
+        }
+    }
+}
+
+/// Records how the caller selected the already-resolved immutable target IDs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CatalogJobTargetSelection {
+    ExplicitIds,
+    Selector(String),
+    MatchLabels(BTreeMap<String, String>),
+    Runbook,
+}
+
+/// Validated selection metadata. Adapters serialize it without resolving labels again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CatalogJobSelectorSnapshot {
+    ExplicitIds(Vec<AgentId>),
+    Selector(Selector),
+    MatchLabels(BTreeMap<String, String>),
+    Runbook(Selector),
+}
+
+/// All creation effects prepared before the first durable write. The repository
+/// must commit them together, rechecking the active/ready/document binding inside
+/// that transaction. It must not dispatch tasks or fall back to sequential writes.
+/// Only this Application boundary constructs the bundle; adapters get read-only access.
+pub struct CatalogRunbookJobCreation<'a> {
+    job: &'a Job,
+    task: &'a RunbookExecutionTask,
+    provenance: &'a fleet_domain::CatalogRunbookProvenance,
+    assignments: &'a [TaskEnvelope],
+    approval_request: Option<&'a ApprovalRequestRecord>,
+    audit_events: &'a [AuditEvent],
+    strategy: &'a CatalogJobCreationStrategy,
+    selector_snapshot: &'a CatalogJobSelectorSnapshot,
+}
+
+impl CatalogRunbookJobCreation<'_> {
+    /// Runs inside the same serialized identity/catalog transaction as all effects.
+    /// Audit metadata must name the authenticated actor and never grants authority itself.
+    pub fn authorize<R: admin_identity::AdminWriteRead + ?Sized>(
+        &self,
+        repository: &R,
+        principal: &admin_identity::AdminMutationPrincipal,
+        operation: &dyn admin_identity::AdminOperation,
+    ) -> Result<(), admin_identity::AdminAccessError> {
+        let actor = admin_identity::AuthorizeAdminWrite::execute(
+            repository,
+            principal,
+            operation,
+            fleet_domain::AdminPermission::JobCreate,
+        )?;
+        if self.audit_events.is_empty()
+            || self
+                .audit_events
+                .iter()
+                .any(|event| event.actor.as_str() != actor.as_str())
+            || self
+                .approval_request
+                .is_some_and(|approval| approval.requester != actor.as_str())
+        {
+            return Err(admin_identity::AdminAccessError::Unauthorized);
+        }
+        Ok(())
+    }
+    pub fn job(&self) -> &Job {
+        self.job
+    }
+    pub fn task(&self) -> &RunbookExecutionTask {
+        self.task
+    }
+    pub fn provenance(&self) -> &fleet_domain::CatalogRunbookProvenance {
+        self.provenance
+    }
+    pub fn assignments(&self) -> &[TaskEnvelope] {
+        self.assignments
+    }
+    pub fn approval_request(&self) -> Option<&ApprovalRequestRecord> {
+        self.approval_request
+    }
+    pub fn audit_events(&self) -> &[AuditEvent] {
+        self.audit_events
+    }
+    pub fn strategy(&self) -> &CatalogJobCreationStrategy {
+        self.strategy
+    }
+    pub fn selector_snapshot(&self) -> &CatalogJobSelectorSnapshot {
+        self.selector_snapshot
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Non-saved outcomes must leave every creation effect unchanged.
+pub enum CatalogRunbookJobCreationOutcome {
+    Saved,
+    SelectionChanged,
+    DuplicateJob,
+}
+
+/// Only immutable catalog reads needed to prepare one Job. Registration, sync and
+/// activation writes do not belong to this execution boundary.
+pub trait CatalogJobCreationRead {
+    type Error;
+    fn execution_source(&self, id: &CatalogSourceId) -> Result<Option<CatalogSource>, Self::Error>;
+    fn execution_revision(
+        &self,
+        id: &CatalogSourceId,
+        commit: &CatalogCommitId,
+    ) -> Result<Option<CatalogRevision>, Self::Error>;
+    fn execution_document(
+        &self,
+        id: &CatalogSourceId,
+        commit: &CatalogCommitId,
+        path: &str,
+    ) -> Result<Option<CatalogDocumentRecord>, Self::Error>;
+}
+impl<R: CatalogRepository + ?Sized> CatalogJobCreationRead for R {
+    type Error = R::Error;
+    fn execution_source(&self, id: &CatalogSourceId) -> Result<Option<CatalogSource>, Self::Error> {
+        self.find_catalog_source(id)
+    }
+    fn execution_revision(
+        &self,
+        id: &CatalogSourceId,
+        commit: &CatalogCommitId,
+    ) -> Result<Option<CatalogRevision>, Self::Error> {
+        self.find_catalog_revision(id, commit)
+    }
+    fn execution_document(
+        &self,
+        id: &CatalogSourceId,
+        commit: &CatalogCommitId,
+        path: &str,
+    ) -> Result<Option<CatalogDocumentRecord>, Self::Error> {
+        self.find_catalog_document(id, commit, path)
+    }
+}
+
+/// Trusted atomic write boundary for catalog execution; no default fallback.
+/// Human interfaces use AdminCatalogJobRepository through CreateAuthorizedCatalogRunbookJob.
+pub trait CatalogRunbookJobCreationRepository: CatalogJobCreationRead {
+    fn commit_catalog_runbook_job(
+        &mut self,
+        creation: CatalogRunbookJobCreation<'_>,
+    ) -> Result<CatalogRunbookJobCreationOutcome, Self::Error>;
+}
+
+/// Input for one immutable, already activated catalog document. The runbook body
+/// deliberately is not caller supplied. The application reads it from the
 /// durable catalog record after verifying the source, active revision, document path, and
 /// checksum supplied by the caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateCatalogRunbookJobInput {
+    pub strategy: CatalogJobCreationStrategy,
+    pub target_selection: CatalogJobTargetSelection,
     pub source_id: String,
     pub commit: String,
     pub path: String,
@@ -6594,7 +6851,7 @@ pub struct CreateCatalogRunbookJobInput {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CreateCatalogRunbookJobError<RepoError, AuditError, SignError> {
+pub enum CreateCatalogRunbookJobError<RepoError, SignError> {
     Catalog(CatalogError),
     SourceNotFound,
     RevisionNotFound,
@@ -6602,29 +6859,29 @@ pub enum CreateCatalogRunbookJobError<RepoError, AuditError, SignError> {
     RevisionNotReady,
     DocumentNotFound,
     ChecksumMismatch,
+    InvalidTargetSelection,
+    DuplicateTargets,
+    SelectionChanged,
+    DuplicateJob,
     Domain(JobError),
     Agent(AgentError),
     InvalidRunbook(String),
     NoTargets,
     Repository(RepoError),
-    Audit(AuditError),
     Sign(SignError),
 }
 
-pub type CreateCatalogRunbookJobResult<R, A, S> = Result<
+pub type CreateCatalogRunbookJobResult<R, S> = Result<
     CreateRunbookJobOutput,
     CreateCatalogRunbookJobError<
-        <R as TaskAssignmentRepository>::Error,
-        <A as AuditWriter>::Error,
+        <R as CatalogJobCreationRead>::Error,
         <S as TaskEnvelopeSigner>::Error,
     >,
 >;
 
-impl<RepoError, AuditError, SignError> Display
-    for CreateCatalogRunbookJobError<RepoError, AuditError, SignError>
+impl<RepoError, SignError> Display for CreateCatalogRunbookJobError<RepoError, SignError>
 where
     RepoError: Display,
-    AuditError: Display,
     SignError: Display,
 {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
@@ -6638,30 +6895,42 @@ where
             Self::ChecksumMismatch => {
                 formatter.write_str("catalog document checksum does not match")
             }
+            Self::InvalidTargetSelection => {
+                formatter.write_str("catalog target selection is invalid")
+            }
+            Self::DuplicateTargets => formatter.write_str("catalog targets must be unique"),
+            Self::SelectionChanged => {
+                formatter.write_str("catalog selection changed before commit")
+            }
+            Self::DuplicateJob => formatter.write_str("catalog job id already exists"),
             Self::Domain(error) => write!(formatter, "{error}"),
             Self::Agent(error) => write!(formatter, "{error}"),
             Self::InvalidRunbook(error) => write!(formatter, "invalid runbook: {error}"),
             Self::NoTargets => formatter.write_str("runbook job requires at least one target"),
             Self::Repository(error) => write!(formatter, "repository error: {error}"),
-            Self::Audit(error) => write!(formatter, "audit error: {error}"),
             Self::Sign(error) => write!(formatter, "sign error: {error}"),
         }
     }
 }
 
-/// Creates an approved-and-signed Runbook Job using a durable, active catalog snapshot.
+impl<R: Debug + Display, S: Debug + Display> std::error::Error
+    for CreateCatalogRunbookJobError<R, S>
+{
+}
+
+/// Prepares signed assignments, pending approval and audits from a durable active
+/// catalog document, then requests one atomic creation commit. It never dispatches.
+/// Human interfaces must call CreateAuthorizedCatalogRunbookJob to bind current authority.
 pub struct CreateCatalogRunbookJob;
 
 impl CreateCatalogRunbookJob {
-    pub fn execute<R, A, S>(
+    pub fn execute<R, S>(
         repo: &mut R,
-        audit: &mut A,
         signer: &mut S,
         input: CreateCatalogRunbookJobInput,
-    ) -> CreateCatalogRunbookJobResult<R, A, S>
+    ) -> CreateCatalogRunbookJobResult<R, S>
     where
-        R: RunbookJobRepository + CatalogRepository<Error = <R as TaskAssignmentRepository>::Error>,
-        A: AuditWriter,
+        R: CatalogRunbookJobCreationRepository,
         S: TaskEnvelopeSigner,
     {
         let source_id = CatalogSourceId::new(input.source_id.clone())
@@ -6669,28 +6938,47 @@ impl CreateCatalogRunbookJob {
         let commit = CatalogCommitId::new(input.commit.clone())
             .map_err(CreateCatalogRunbookJobError::Catalog)?;
         let source = repo
-            .find_catalog_source(&source_id)
+            .execution_source(&source_id)
             .map_err(CreateCatalogRunbookJobError::Repository)?
             .ok_or(CreateCatalogRunbookJobError::SourceNotFound)?;
+        if source.id() != &source_id {
+            return Err(CreateCatalogRunbookJobError::SelectionChanged);
+        }
         if source.active_revision() != Some(&commit) {
             return Err(CreateCatalogRunbookJobError::RevisionNotActive);
         }
         let revision = repo
-            .find_catalog_revision(&source_id, &commit)
+            .execution_revision(&source_id, &commit)
             .map_err(CreateCatalogRunbookJobError::Repository)?
             .ok_or(CreateCatalogRunbookJobError::RevisionNotFound)?;
+        if revision.source_id() != &source_id || revision.commit() != &commit {
+            return Err(CreateCatalogRunbookJobError::SelectionChanged);
+        }
         if !matches!(revision.state(), CatalogRevisionState::Ready { .. }) {
             return Err(CreateCatalogRunbookJobError::RevisionNotReady);
         }
         let record = repo
-            .find_catalog_document(&source_id, &commit, &input.path)
+            .execution_document(&source_id, &commit, &input.path)
             .map_err(CreateCatalogRunbookJobError::Repository)?
             .ok_or(CreateCatalogRunbookJobError::DocumentNotFound)?;
+        if record.document.source_id() != &source_id
+            || record.document.commit() != &commit
+            || record.document.path() != input.path
+        {
+            return Err(CreateCatalogRunbookJobError::SelectionChanged);
+        }
         if record.document.checksum() != input.checksum {
             return Err(CreateCatalogRunbookJobError::ChecksumMismatch);
         }
         let provenance = fleet_domain::CatalogRunbookProvenance::from_document(&record.document)
             .map_err(CreateCatalogRunbookJobError::Catalog)?;
+        let strategy = input.strategy;
+        let selection = input.target_selection;
+        if input.target_agent_ids.iter().collect::<BTreeSet<_>>().len()
+            != input.target_agent_ids.len()
+        {
+            return Err(CreateCatalogRunbookJobError::DuplicateTargets);
+        }
         let runbook_input = CreateRunbookJobInput {
             job_id: input.job_id.clone(),
             target_agent_ids: input.target_agent_ids,
@@ -6723,13 +7011,32 @@ impl CreateCatalogRunbookJob {
                 .queue(false)
                 .map_err(CreateCatalogRunbookJobError::Domain)?;
         }
-        repo.save_catalog_runbook_job_with_assignments(
-            signed.job,
-            &signed.task,
-            &provenance,
-            &signed.envelopes,
-        )
-        .map_err(CreateCatalogRunbookJobError::Repository)?;
+        let selector_snapshot = match selection {
+            CatalogJobTargetSelection::ExplicitIds => CatalogJobSelectorSnapshot::ExplicitIds(
+                signed
+                    .targets
+                    .iter()
+                    .map(|target| target.agent_id.clone())
+                    .collect(),
+            ),
+            CatalogJobTargetSelection::Selector(source) => CatalogJobSelectorSnapshot::Selector(
+                Selector::parse(&source)
+                    .map_err(|_| CreateCatalogRunbookJobError::InvalidTargetSelection)?,
+            ),
+            CatalogJobTargetSelection::MatchLabels(labels) => {
+                Selector::from_match_labels(labels.clone())
+                    .map_err(|_| CreateCatalogRunbookJobError::InvalidTargetSelection)?;
+                CatalogJobSelectorSnapshot::MatchLabels(labels)
+            }
+            CatalogJobTargetSelection::Runbook => CatalogJobSelectorSnapshot::Runbook(
+                parse_runbook_document(signed.task.runbook_document())
+                    .map_err(|error| {
+                        CreateCatalogRunbookJobError::InvalidRunbook(error.to_string())
+                    })?
+                    .target_selector,
+            ),
+        };
+        let mut audit_events = Vec::new();
         let approval_request =
             if signed.approval_requirement != fleet_domain::ApprovalRequirement::NotRequired {
                 let approval = ApprovalRequest::new(
@@ -6744,30 +7051,25 @@ impl CreateCatalogRunbookJob {
                 )
                 .map_err(CreateCatalogRunbookJobError::Domain)?;
                 let record = approval_request_to_record(&approval);
-                repo.insert_approval_request(record.clone())
-                    .map_err(CreateCatalogRunbookJobError::Repository)?;
-                audit
-                    .write(AuditEvent {
-                        category: AuditCategory::Approval,
-                        action: "approval_requested".to_owned(),
-                        actor: AuditActor::new(runbook_input.confirmed_by.clone()),
-                        target: AuditTarget::new(runbook_input.job_id.clone()),
-                        value: AuditValue::Plain(format!(
-                            "approval_id={},reason={},confirmed_high_risk={},target_count={}",
-                            record.id,
-                            record.reason,
-                            runbook_input.confirmed_high_risk,
-                            signed.targets.len()
-                        )),
-                        occurred_at: runbook_input.issued_at,
-                    })
-                    .map_err(CreateCatalogRunbookJobError::Audit)?;
+                audit_events.push(AuditEvent {
+                    category: AuditCategory::Approval,
+                    action: "approval_requested".to_owned(),
+                    actor: AuditActor::new(runbook_input.confirmed_by.clone()),
+                    target: AuditTarget::new(runbook_input.job_id.clone()),
+                    value: AuditValue::Plain(format!(
+                        "approval_id={},reason={},confirmed_high_risk={},target_count={}",
+                        record.id,
+                        record.reason,
+                        runbook_input.confirmed_high_risk,
+                        signed.targets.len()
+                    )),
+                    occurred_at: runbook_input.issued_at,
+                });
                 Some(record)
             } else {
                 None
             };
-        audit
-            .write(AuditEvent {
+        audit_events.push(AuditEvent {
                 category: AuditCategory::Job,
                 action: "catalog_runbook_job_created".to_owned(),
                 actor: AuditActor::new(runbook_input.confirmed_by.clone()),
@@ -6783,8 +7085,28 @@ impl CreateCatalogRunbookJob {
                     signed.targets.len()
                 )),
                 occurred_at: runbook_input.issued_at,
+            });
+        match repo
+            .commit_catalog_runbook_job(CatalogRunbookJobCreation {
+                job: &signed.job,
+                task: &signed.task,
+                provenance: &provenance,
+                assignments: &signed.envelopes,
+                approval_request: approval_request.as_ref(),
+                audit_events: &audit_events,
+                strategy: &strategy,
+                selector_snapshot: &selector_snapshot,
             })
-            .map_err(CreateCatalogRunbookJobError::Audit)?;
+            .map_err(CreateCatalogRunbookJobError::Repository)?
+        {
+            CatalogRunbookJobCreationOutcome::Saved => {}
+            CatalogRunbookJobCreationOutcome::SelectionChanged => {
+                return Err(CreateCatalogRunbookJobError::SelectionChanged);
+            }
+            CatalogRunbookJobCreationOutcome::DuplicateJob => {
+                return Err(CreateCatalogRunbookJobError::DuplicateJob);
+            }
+        }
 
         Ok(CreateRunbookJobOutput {
             task: signed.task,
@@ -6795,9 +7117,9 @@ impl CreateCatalogRunbookJob {
     }
 }
 
-fn map_create_catalog_runbook_job_error<RepoError, AuditError, SignError>(
+fn map_create_catalog_runbook_job_error<RepoError, SignError>(
     error: BuildSignedRunbookJobError<SignError>,
-) -> CreateCatalogRunbookJobError<RepoError, AuditError, SignError> {
+) -> CreateCatalogRunbookJobError<RepoError, SignError> {
     match error {
         BuildSignedRunbookJobError::Domain(error) => CreateCatalogRunbookJobError::Domain(error),
         BuildSignedRunbookJobError::Agent(error) => CreateCatalogRunbookJobError::Agent(error),
@@ -6807,14 +7129,6 @@ fn map_create_catalog_runbook_job_error<RepoError, AuditError, SignError>(
         BuildSignedRunbookJobError::NoTargets => CreateCatalogRunbookJobError::NoTargets,
         BuildSignedRunbookJobError::Sign(error) => CreateCatalogRunbookJobError::Sign(error),
     }
-}
-
-fn runbook_payload_hash(task: &RunbookExecutionTask, target: &JobTarget, index: usize) -> String {
-    format!(
-        "runbook:{index}:{}:{}",
-        target.agent_id.as_str(),
-        task.runbook_document()
-    )
 }
 
 fn approval_request_to_record(approval: &ApprovalRequest) -> ApprovalRequestRecord {
@@ -7302,6 +7616,19 @@ impl PreviewSelector {
     where
         R: AgentInventoryRepository,
     {
+        Self::execute_with_connected_agents(repo, input, &BTreeSet::new())
+    }
+
+    /// Uses the caller's current session snapshot for preview liveness only.
+    /// Disabled targets stay excluded; no Agent record or dispatch authority is changed.
+    pub fn execute_with_connected_agents<R>(
+        repo: &R,
+        input: SelectorPreviewInput,
+        connected_agent_ids: &BTreeSet<String>,
+    ) -> Result<SelectorPreviewOutput, R::Error>
+    where
+        R: AgentInventoryRepository,
+    {
         let agents = ListInventoryAgents::execute(repo)?;
         let matched = select_agents(&agents, &input.selector);
         let selection = select_dispatch_targets(&agents, &input.selector);
@@ -7315,7 +7642,14 @@ impl PreviewSelector {
             .map(|agent| SelectorPreviewAgentRecord {
                 agent_id: agent.id().as_str().to_owned(),
                 name: agent.name().as_str().to_owned(),
-                status: agent_status_to_str(agent.status()).to_owned(),
+                status: if agent.status() != AgentStatus::Disabled
+                    && connected_agent_ids.contains(agent.id().as_str())
+                {
+                    "online"
+                } else {
+                    agent_status_to_str(agent.status())
+                }
+                .to_owned(),
                 labels: agent
                     .labels()
                     .iter()
@@ -7324,6 +7658,10 @@ impl PreviewSelector {
                 selected_for_dispatch: selected_agent_ids.contains(agent.id().as_str()),
             })
             .collect::<Vec<_>>();
+        let offline_count = agents
+            .iter()
+            .filter(|agent| agent.status == "offline")
+            .count();
         let mut warnings = Vec::new();
         if selection.disabled_count > 0 {
             warnings.push(SelectorPreviewWarningRecord {
@@ -7334,12 +7672,12 @@ impl PreviewSelector {
                 ),
             });
         }
-        if selection.offline_count > 0 {
+        if offline_count > 0 {
             warnings.push(SelectorPreviewWarningRecord {
                 code: "offline_agents_will_queue".to_owned(),
                 message: format!(
                     "{} offline agent(s) match the selector and will remain queued until connected",
-                    selection.offline_count
+                    offline_count
                 ),
             });
         }
@@ -7354,7 +7692,7 @@ impl PreviewSelector {
             matched_count: selection.matched_count,
             selected_count: selection.targets.len(),
             disabled_count: selection.disabled_count,
-            offline_count: selection.offline_count,
+            offline_count,
             agents,
             warnings,
         })
@@ -7398,8 +7736,31 @@ impl JobDispatchGate {
     }
 }
 
+/// A first-delivery claim never grants task execution authority. Storage and
+/// expiry refusals leave the durable assignment unchanged; an existing owner
+/// or changed canonical input is not claimed again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssignmentDispatchClaim {
+    Claimed,
+    NotClaimed,
+    Expired,
+    DeferredStorage(storage_admission::StorageAdmissionError),
+}
+
 pub trait DispatchAssignmentRepository {
     type Error;
+
+    /// Atomically claims only the exact canonical queued envelope while its Job
+    /// remains dispatchable and Agent enabled. Check retained capacity after
+    /// transaction acquisition and before commit; re-read expiry with `clock`.
+    /// Existing owners/terminal records are not re-admitted. No sequential or
+    /// unguarded default is allowed for this first-delivery boundary.
+    fn claim_new_assignment_for_dispatch(
+        &mut self,
+        envelope: &TaskEnvelope,
+        storage: &dyn storage_admission::NewWorkStorageCheck,
+        clock: &dyn Fn() -> SystemTime,
+    ) -> Result<AssignmentDispatchClaim, Self::Error>;
 
     fn list_pending_assignments(
         &self,
@@ -7418,6 +7779,8 @@ pub trait DispatchAssignmentRepository {
         task_id: &TaskId,
         now: SystemTime,
         reason: &str,
+        remediation: Option<&delivery::ControllerPreparedRemediation>,
+        atomic_audit: Option<&AuditEvent>,
     ) -> Result<(), Self::Error>;
     fn mark_assignment_dispatched(
         &mut self,
@@ -7436,14 +7799,37 @@ pub trait DispatchAssignmentRepository {
         reason: &str,
     ) -> Result<(), Self::Error>;
     fn mark_job_running(&mut self, job_id: &JobId, now: SystemTime) -> Result<(), Self::Error>;
-    fn mark_job_expired(&mut self, job_id: &JobId, now: SystemTime) -> Result<(), Self::Error>;
+    fn find_dispatch_remediation(
+        &self,
+        job_id: &JobId,
+    ) -> Result<Option<RemediationRequestRecord>, Self::Error>;
+    /// Atomically applies the expired Job and any matching prepared remediation transition.
+    fn mark_job_expired(
+        &mut self,
+        job_id: &JobId,
+        now: SystemTime,
+        remediation: Option<&delivery::ControllerPreparedRemediation>,
+    ) -> Result<(), Self::Error>;
+}
+
+/// An unsent compatibility deferral is distinct from a failed transport write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssignmentDispatchSend {
+    Sent,
+    DeferredPeer,
 }
 
 pub trait PendingAssignmentDispatcher {
     type Error;
 
     fn has_active_session(&self, agent_id: &AgentId) -> bool;
-    fn dispatch(&mut self, assignment: &PendingTaskAssignment) -> Result<(), Self::Error>;
+    /// Only the authenticated current session may establish guard support.
+    fn supports_storage_guard(&self, agent_id: &AgentId) -> bool;
+    /// Rechecks current-session support atomically with enqueueing new work.
+    fn dispatch(
+        &mut self,
+        assignment: &PendingTaskAssignment,
+    ) -> Result<AssignmentDispatchSend, Self::Error>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -7463,12 +7849,16 @@ pub struct DispatchPendingAssignmentsOutput {
     pub skipped_concurrency_count: usize,
     pub skipped_max_failures_count: usize,
     pub failed_count: usize,
+    pub deferred_storage_count: usize,
+    pub deferred_peer_count: usize,
+    pub storage_reason: Option<fleet_domain::storage_pressure::CapacityBlockReason>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DispatchPendingAssignmentsError<RepoError, AuditError> {
     Repository(RepoError),
     Audit(AuditError),
+    InvalidRemediationTransition,
 }
 
 impl<RepoError, AuditError> Display for DispatchPendingAssignmentsError<RepoError, AuditError>
@@ -7480,18 +7870,66 @@ where
         match self {
             Self::Repository(error) => write!(formatter, "repository error: {error}"),
             Self::Audit(error) => write!(formatter, "audit error: {error}"),
+            Self::InvalidRemediationTransition => {
+                write!(formatter, "invalid remediation dispatch transition")
+            }
         }
     }
 }
 
 pub struct DispatchPendingAssignments;
 
+fn expire_dispatch_job<R: DispatchAssignmentRepository, AuditError>(
+    repo: &mut R,
+    job_id: &JobId,
+    now: SystemTime,
+) -> Result<(), DispatchPendingAssignmentsError<R::Error, AuditError>> {
+    let record = repo
+        .find_dispatch_remediation(job_id)
+        .map_err(DispatchPendingAssignmentsError::Repository)?;
+    let prepared = match record {
+        Some(record)
+            if matches!(
+                record.status.as_str(),
+                "expired" | "canceled" | "failed" | "rejected" | "resolved"
+            ) =>
+        {
+            None
+        }
+        Some(record) => {
+            let expected = record.status.clone();
+            let (updated, audit) = PrepareRemediationExecutionTransition::execute(
+                record,
+                job_id.as_str(),
+                RemediationExecutionTransition::Result(RemediationJobResultStatus::Expired),
+                "controller-dispatch",
+                now,
+            )
+            .map_err(|_| DispatchPendingAssignmentsError::InvalidRemediationTransition)?
+            .ok_or(DispatchPendingAssignmentsError::InvalidRemediationTransition)?;
+            Some(delivery::ControllerPreparedRemediation::new(
+                expected, updated, audit,
+            ))
+        }
+        None => None,
+    };
+    repo.mark_job_expired(job_id, now, prepared.as_ref())
+        .map_err(DispatchPendingAssignmentsError::Repository)
+}
+
 impl DispatchPendingAssignments {
+    /// Rechecks retained capacity and precise expiry before claim and send.
+    /// Capacity refusal leaves work queued; it is not a terminal task failure.
+    /// The caller collects physical evidence outside repository/runtime locks;
+    /// `clock` must be a side-effect-free current-time source. Repository or
+    /// audit failures remain errors, including a failed claim release.
     pub fn execute<R, D, A>(
         repo: &mut R,
         dispatcher: &mut D,
         audit: &mut A,
         input: DispatchPendingAssignmentsInput,
+        storage: &dyn storage_admission::NewWorkStorageCheck,
+        clock: &dyn Fn() -> SystemTime,
     ) -> Result<DispatchPendingAssignmentsOutput, DispatchPendingAssignmentsError<R::Error, A::Error>>
     where
         R: DispatchAssignmentRepository,
@@ -7507,9 +7945,9 @@ impl DispatchPendingAssignments {
         let mut gate_by_job = BTreeMap::<String, JobDispatchGate>::new();
 
         for assignment in assignments {
-            if assignment.envelope.expires_at.is_expired_at(input.now) {
-                repo.mark_job_expired(&assignment.envelope.job_id, input.now)
-                    .map_err(DispatchPendingAssignmentsError::Repository)?;
+            let now = clock();
+            if assignment.envelope.expires_at.is_expired_at(now) {
+                expire_dispatch_job(repo, &assignment.envelope.job_id, now)?;
                 output.skipped_expired_count += 1;
                 continue;
             }
@@ -7556,26 +7994,60 @@ impl DispatchPendingAssignments {
                 .map_err(DispatchPendingAssignmentsError::Repository)?
             {
                 let capability_snapshot =
-                    capability_snapshot.stale_if_older_than(input.now, CAPABILITY_SNAPSHOT_MAX_AGE);
+                    capability_snapshot.stale_if_older_than(now, CAPABILITY_SNAPSHOT_MAX_AGE);
                 let capability_evaluation =
                     capability_snapshot.evaluate(RuntimePrimitive::for_task(&assignment.task));
                 if capability_evaluation.status != CapabilitySnapshotStatus::Compatible {
                     let reason = capability_rejection_reason(&capability_evaluation);
-                    repo.mark_assignment_rejected(&assignment.envelope.task_id, input.now, &reason)
+                    let remediation = repo
+                        .find_dispatch_remediation(&assignment.envelope.job_id)
                         .map_err(DispatchPendingAssignmentsError::Repository)?;
-                    audit
-                        .write(dispatch_audit_event(
-                            "assignment_rejected_capability",
-                            &assignment,
-                            AuditValue::Plain(format!(
-                                "agent_id={},task_id={},assignment_status=rejected,reason_code=capability_unsupported,reason={}",
-                                assignment.envelope.target_agent_id.as_str(),
-                                assignment.envelope.task_id.as_str(),
-                                reason
-                            )),
-                            input.now,
-                        ))
-                        .map_err(DispatchPendingAssignmentsError::Audit)?;
+                    let prepared = match remediation {
+                        Some(record) => {
+                            let expected = record.status.clone();
+                            let (updated, audit) = PrepareRemediationExecutionTransition::execute(
+                                record,
+                                assignment.envelope.job_id.as_str(),
+                                RemediationExecutionTransition::Result(
+                                    RemediationJobResultStatus::Failed,
+                                ),
+                                "controller-dispatch",
+                                now,
+                            )
+                            .map_err(|_| {
+                                DispatchPendingAssignmentsError::InvalidRemediationTransition
+                            })?
+                            .ok_or(DispatchPendingAssignmentsError::InvalidRemediationTransition)?;
+                            Some(delivery::ControllerPreparedRemediation::new(
+                                expected, updated, audit,
+                            ))
+                        }
+                        None => None,
+                    };
+                    let event = dispatch_audit_event(
+                        "assignment_rejected_capability",
+                        &assignment,
+                        AuditValue::Plain(format!(
+                            "agent_id={},task_id={},assignment_status=rejected,reason_code=capability_unsupported,reason={}",
+                            assignment.envelope.target_agent_id.as_str(),
+                            assignment.envelope.task_id.as_str(),
+                            reason
+                        )),
+                        now,
+                    );
+                    repo.mark_assignment_rejected(
+                        &assignment.envelope.task_id,
+                        now,
+                        &reason,
+                        prepared.as_ref(),
+                        prepared.as_ref().map(|_| &event),
+                    )
+                    .map_err(DispatchPendingAssignmentsError::Repository)?;
+                    if prepared.is_none() {
+                        audit
+                            .write(event)
+                            .map_err(DispatchPendingAssignmentsError::Audit)?;
+                    }
                     output.failed_count += 1;
                     continue;
                 }
@@ -7585,18 +8057,75 @@ impl DispatchPendingAssignments {
                 output.queued_count += 1;
                 continue;
             }
+            if !dispatcher.supports_storage_guard(&assignment.envelope.target_agent_id) {
+                output.deferred_peer_count += 1;
+                output.queued_count += 1;
+                continue;
+            }
 
-            if !repo
-                .claim_assignment_for_dispatch(&assignment.envelope.task_id, input.now)
+            let now = clock();
+            if assignment.envelope.expires_at.is_expired_at(now) {
+                expire_dispatch_job(repo, &assignment.envelope.job_id, now)?;
+                output.skipped_expired_count += 1;
+                continue;
+            }
+            if let Err(error) = storage.check_new_work() {
+                output.deferred_storage_count += 1;
+                output.storage_reason.get_or_insert(error.reason());
+                output.queued_count += 1;
+                continue;
+            }
+
+            match repo
+                .claim_new_assignment_for_dispatch(&assignment.envelope, storage, clock)
                 .map_err(DispatchPendingAssignmentsError::Repository)?
             {
+                AssignmentDispatchClaim::Claimed => {}
+                AssignmentDispatchClaim::NotClaimed => {
+                    output.queued_count += 1;
+                    continue;
+                }
+                AssignmentDispatchClaim::Expired => {
+                    expire_dispatch_job(repo, &assignment.envelope.job_id, clock())?;
+                    output.skipped_expired_count += 1;
+                    continue;
+                }
+                AssignmentDispatchClaim::DeferredStorage(error) => {
+                    output.deferred_storage_count += 1;
+                    output.storage_reason.get_or_insert(error.reason());
+                    output.queued_count += 1;
+                    continue;
+                }
+            }
+
+            let now = clock();
+            if assignment.envelope.expires_at.is_expired_at(now) {
+                repo.release_assignment_dispatch_claim(
+                    &assignment.envelope.task_id,
+                    now,
+                    "task_expired_before_dispatch",
+                )
+                .map_err(DispatchPendingAssignmentsError::Repository)?;
+                expire_dispatch_job(repo, &assignment.envelope.job_id, now)?;
+                output.skipped_expired_count += 1;
+                continue;
+            }
+            if let Err(error) = storage.check_new_work() {
+                repo.release_assignment_dispatch_claim(
+                    &assignment.envelope.task_id,
+                    now,
+                    "storage_pressure",
+                )
+                .map_err(DispatchPendingAssignmentsError::Repository)?;
+                output.deferred_storage_count += 1;
+                output.storage_reason.get_or_insert(error.reason());
                 output.queued_count += 1;
                 continue;
             }
 
             match dispatcher.dispatch(&assignment) {
-                Ok(()) => {
-                    repo.mark_job_running(&assignment.envelope.job_id, input.now)
+                Ok(AssignmentDispatchSend::Sent) => {
+                    repo.mark_job_running(&assignment.envelope.job_id, now)
                         .map_err(DispatchPendingAssignmentsError::Repository)?;
                     *local_dispatched_by_job
                         .entry(assignment.envelope.job_id.as_str().to_owned())
@@ -7616,16 +8145,26 @@ impl DispatchPendingAssignments {
                                 assignment.envelope.task_id.as_str(),
                                 dispatch_latency_ms
                             )),
-                            input.now,
+                            now,
                         ))
                         .map_err(DispatchPendingAssignmentsError::Audit)?;
                     output.dispatched_count += 1;
+                }
+                Ok(AssignmentDispatchSend::DeferredPeer) => {
+                    repo.release_assignment_dispatch_claim(
+                        &assignment.envelope.task_id,
+                        now,
+                        "storage_guard_peer_unavailable",
+                    )
+                    .map_err(DispatchPendingAssignmentsError::Repository)?;
+                    output.deferred_peer_count += 1;
+                    output.queued_count += 1;
                 }
                 Err(error) => {
                     let error = error.to_string();
                     repo.release_assignment_dispatch_claim(
                         &assignment.envelope.task_id,
-                        input.now,
+                        now,
                         &error,
                     )
                     .map_err(DispatchPendingAssignmentsError::Repository)?;
@@ -7645,7 +8184,7 @@ impl DispatchPendingAssignments {
                                 dispatch_latency_ms,
                                 error
                             )),
-                            input.now,
+                            now,
                         ))
                         .map_err(DispatchPendingAssignmentsError::Audit)?;
                     output.failed_count += 1;
@@ -8065,6 +8604,14 @@ pub fn application_layer_name() -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    mod dispatch_storage_tests;
+    struct TestStorageAvailable;
+    impl crate::storage_admission::NewWorkStorageCheck for TestStorageAvailable {
+        fn check_new_work(&self) -> Result<(), crate::storage_admission::StorageAdmissionError> {
+            Ok(())
+        }
+    }
+
     use super::*;
     use fleet_domain::{AgentFingerprint, AgentIdentity, AgentLabel, AgentName, AgentPublicKey};
     use std::convert::Infallible;
@@ -8287,6 +8834,7 @@ mod tests {
         };
         let mut dispatcher = FakePendingAssignmentDispatcher {
             active_agent_ids: vec!["web-01".to_owned()],
+            storage_guard_agent_ids: vec!["web-01".to_owned()],
             ..Default::default()
         };
         let mut audit = FakeAuditWriter::default();
@@ -8301,6 +8849,8 @@ mod tests {
                 now,
                 limit: 10,
             },
+            &TestStorageAvailable,
+            &|| now,
         )
         .unwrap();
 
@@ -8352,6 +8902,7 @@ mod tests {
         };
         let mut dispatcher = FakePendingAssignmentDispatcher {
             active_agent_ids: vec!["web-01".to_owned()],
+            storage_guard_agent_ids: vec!["web-01".to_owned()],
             ..Default::default()
         };
         let mut audit = FakeAuditWriter::default();
@@ -8366,6 +8917,8 @@ mod tests {
                 now,
                 limit: 10,
             },
+            &TestStorageAvailable,
+            &|| now,
         )
         .unwrap();
 
@@ -8423,6 +8976,7 @@ mod tests {
         };
         let mut dispatcher = FakePendingAssignmentDispatcher {
             active_agent_ids: vec!["web-01".to_owned()],
+            storage_guard_agent_ids: vec!["web-01".to_owned()],
             ..Default::default()
         };
         let mut audit = FakeAuditWriter::default();
@@ -8437,6 +8991,8 @@ mod tests {
                 now,
                 limit: 10,
             },
+            &TestStorageAvailable,
+            &|| now,
         )
         .unwrap();
 
@@ -8479,6 +9035,8 @@ mod tests {
                 now,
                 limit: 10,
             },
+            &TestStorageAvailable,
+            &|| now,
         )
         .unwrap();
 
@@ -8511,6 +9069,7 @@ mod tests {
         };
         let mut dispatcher = FakePendingAssignmentDispatcher {
             active_agent_ids: vec!["web-01".to_owned()],
+            storage_guard_agent_ids: vec!["web-01".to_owned()],
             ..Default::default()
         };
         let mut audit = FakeAuditWriter::default();
@@ -8525,6 +9084,8 @@ mod tests {
                 now,
                 limit: 10,
             },
+            &TestStorageAvailable,
+            &|| now,
         )
         .unwrap();
 
@@ -8554,6 +9115,7 @@ mod tests {
         };
         let mut dispatcher = FakePendingAssignmentDispatcher {
             active_agent_ids: vec!["web-01".to_owned()],
+            storage_guard_agent_ids: vec!["web-01".to_owned()],
             ..Default::default()
         };
         let mut audit = FakeAuditWriter::default();
@@ -8568,6 +9130,8 @@ mod tests {
                 now,
                 limit: 10,
             },
+            &TestStorageAvailable,
+            &|| now,
         )
         .unwrap();
 
@@ -8597,6 +9161,7 @@ mod tests {
         };
         let mut dispatcher = FakePendingAssignmentDispatcher {
             active_agent_ids: vec!["web-01".to_owned()],
+            storage_guard_agent_ids: vec!["web-01".to_owned()],
             failed_task_ids: vec!["task-1".to_owned()],
             ..Default::default()
         };
@@ -8612,6 +9177,8 @@ mod tests {
                 now,
                 limit: 10,
             },
+            &TestStorageAvailable,
+            &|| now,
         )
         .unwrap();
 
@@ -8652,6 +9219,7 @@ mod tests {
         };
         let mut dispatcher = FakePendingAssignmentDispatcher {
             active_agent_ids: vec!["web-01".to_owned()],
+            storage_guard_agent_ids: vec!["web-01".to_owned()],
             ..Default::default()
         };
         let mut audit = FakeAuditWriter::default();
@@ -8666,6 +9234,8 @@ mod tests {
                 now,
                 limit: 10,
             },
+            &TestStorageAvailable,
+            &|| now,
         )
         .unwrap();
 
@@ -8704,6 +9274,7 @@ mod tests {
         };
         let mut dispatcher = FakePendingAssignmentDispatcher {
             active_agent_ids: vec!["web-01".to_owned(), "web-02".to_owned()],
+            storage_guard_agent_ids: vec!["web-01".to_owned(), "web-02".to_owned()],
             ..Default::default()
         };
         let mut audit = FakeAuditWriter::default();
@@ -8718,6 +9289,8 @@ mod tests {
                 now,
                 limit: 10,
             },
+            &TestStorageAvailable,
+            &|| now,
         )
         .unwrap();
 
@@ -8751,6 +9324,7 @@ mod tests {
         };
         let mut dispatcher = FakePendingAssignmentDispatcher {
             active_agent_ids: vec!["web-01".to_owned()],
+            storage_guard_agent_ids: vec!["web-01".to_owned()],
             ..Default::default()
         };
         let mut audit = FakeAuditWriter::default();
@@ -8765,6 +9339,8 @@ mod tests {
                 now,
                 limit: 10,
             },
+            &TestStorageAvailable,
+            &|| now,
         )
         .unwrap();
 
@@ -9020,6 +9596,7 @@ mod tests {
                 approval_request_id: "approval-drift".to_owned(),
                 approval_expires_at: SystemTime::UNIX_EPOCH + Duration::from_secs(60),
             },
+            &TestStorageAvailable,
         )
         .unwrap();
 
@@ -9035,7 +9612,11 @@ mod tests {
         assert_eq!(audit.events[0].action, "drift_check_job_created");
         assert_eq!(output.targets.len(), 1);
         assert_eq!(output.envelopes.len(), 1);
-        assert!(output.envelopes[0].payload_hash.starts_with("drift_check:"));
+        assert!(
+            output.envelopes[0]
+                .payload_hash
+                .starts_with(fleet_domain::TASK_SIGNING_PROFILE)
+        );
         assert!(output.envelopes[0].signature.is_some());
     }
 
@@ -9098,8 +9679,241 @@ mod tests {
         );
         assert_eq!(output.targets.len(), 1);
         assert_eq!(output.envelopes.len(), 1);
-        assert!(output.envelopes[0].payload_hash.starts_with("runbook:"));
+        assert!(
+            output.envelopes[0]
+                .payload_hash
+                .starts_with(fleet_domain::TASK_SIGNING_PROFILE)
+        );
         assert!(output.envelopes[0].signature.is_some());
+    }
+
+    #[test]
+    fn catalog_creation_requests_one_commit_with_approval_audits_and_dispatch_snapshots() {
+        let mut repo = catalog_creation_repository();
+        let mut input = catalog_runbook_input();
+        input.target_agent_ids = vec!["agent-2".to_owned(), "agent-1".to_owned()];
+        input.strategy = CatalogJobCreationStrategy {
+            concurrency: std::num::NonZeroU32::new(3).unwrap(),
+            max_failures: std::num::NonZeroU32::new(2),
+        };
+        let expected_strategy = input.strategy;
+        let output = CreateCatalogRunbookJob::execute(&mut repo, &mut FakeSigner, input).unwrap();
+        assert_eq!(repo.catalog_creation_calls, 1);
+        assert_eq!(repo.catalog_creation_strategy, Some(expected_strategy));
+        assert_eq!(
+            repo.catalog_creation_selector,
+            Some(CatalogJobSelectorSnapshot::ExplicitIds(vec![
+                AgentId::new("agent-2").unwrap(),
+                AgentId::new("agent-1").unwrap(),
+            ]))
+        );
+        assert_eq!(repo.catalog_creation_audits.len(), 2);
+        assert_eq!(repo.catalog_creation_audits[0].action, "approval_requested");
+        assert_eq!(
+            repo.catalog_creation_audits[1].action,
+            "catalog_runbook_job_created"
+        );
+        assert!(
+            repo.catalog_creation_audits
+                .iter()
+                .all(|event| !plain_audit_value(event).contains("tasks:"))
+        );
+        assert_eq!(repo.approval_requests.len(), 1);
+        assert_eq!(repo.approval_requests[0].status, "pending");
+        assert_eq!(repo.approval_requests[0].job_id, "catalog-runbook-job-1");
+        assert_eq!(output.envelopes.len(), 2);
+        assert_eq!(output.envelopes, repo.saved_assignments);
+        assert!(
+            output
+                .envelopes
+                .iter()
+                .all(|envelope| envelope.signature.is_some())
+        );
+    }
+
+    #[test]
+    fn catalog_creation_captures_the_chosen_selector_without_replacing_the_target_snapshot() {
+        for selection in [
+            CatalogJobTargetSelection::Selector("role=web".to_owned()),
+            CatalogJobTargetSelection::MatchLabels(BTreeMap::from([(
+                "role".to_owned(),
+                "web".to_owned(),
+            )])),
+            CatalogJobTargetSelection::Runbook,
+        ] {
+            let mut repo = catalog_creation_repository();
+            let mut input = catalog_runbook_input();
+            input.target_selection = selection.clone();
+            let output =
+                CreateCatalogRunbookJob::execute(&mut repo, &mut FakeSigner, input).unwrap();
+            assert_eq!(output.targets[0].agent_id.as_str(), "agent-1");
+            match (selection, repo.catalog_creation_selector.unwrap()) {
+                (
+                    CatalogJobTargetSelection::Selector(_),
+                    CatalogJobSelectorSnapshot::Selector(selector),
+                )
+                | (
+                    CatalogJobTargetSelection::Runbook,
+                    CatalogJobSelectorSnapshot::Runbook(selector),
+                ) => assert_eq!(selector, Selector::parse("role=web").unwrap()),
+                (
+                    CatalogJobTargetSelection::MatchLabels(labels),
+                    CatalogJobSelectorSnapshot::MatchLabels(snapshot),
+                ) => assert_eq!(snapshot, labels),
+                other => panic!("selection origin changed: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn catalog_creation_rejects_invalid_targets_selection_kind_and_approval_before_commit() {
+        for case in 0..14 {
+            let mut repo = catalog_creation_repository();
+            let mut input = catalog_runbook_input();
+            match case {
+                0 => input.target_agent_ids.clear(),
+                1 => input.target_agent_ids.push("agent-1".to_owned()),
+                2 => input.target_agent_ids[0].clear(),
+                3 => {
+                    input.target_selection =
+                        CatalogJobTargetSelection::Selector("invalid".to_owned())
+                }
+                4 => {
+                    input.target_selection = CatalogJobTargetSelection::MatchLabels(BTreeMap::new())
+                }
+                5 => input.approval_expires_at = input.issued_at,
+                6 => input.confirmed_by.clear(),
+                7 => {
+                    let document = &repo.catalog_documents[0].document;
+                    repo.catalog_documents[0].document = CatalogDocument::new(
+                        document.source_id().clone(),
+                        document.commit().clone(),
+                        CatalogDocumentKind::Policy,
+                        document.path(),
+                        document.checksum(),
+                    )
+                    .unwrap();
+                }
+                8 => input.source_id.clear(),
+                9 => input.source_id = "source-missing".to_owned(),
+                10 => repo.catalog_revisions.clear(),
+                11 => input.checksum = "d".repeat(64),
+                12 => input.path = "runbooks/missing.yaml".to_owned(),
+                13 => input.timeout = Duration::ZERO,
+                _ => unreachable!(),
+            }
+            let result = CreateCatalogRunbookJob::execute(&mut repo, &mut FakeSigner, input);
+            assert!(result.is_err(), "invalid case {case} was accepted");
+            let classified = match case {
+                0 => matches!(result, Err(CreateCatalogRunbookJobError::NoTargets)),
+                1 => matches!(result, Err(CreateCatalogRunbookJobError::DuplicateTargets)),
+                2 => matches!(result, Err(CreateCatalogRunbookJobError::Agent(_))),
+                3 | 4 => matches!(
+                    result,
+                    Err(CreateCatalogRunbookJobError::InvalidTargetSelection)
+                ),
+                5 | 6 | 13 => matches!(result, Err(CreateCatalogRunbookJobError::Domain(_))),
+                7 | 8 => matches!(result, Err(CreateCatalogRunbookJobError::Catalog(_))),
+                9 => matches!(result, Err(CreateCatalogRunbookJobError::SourceNotFound)),
+                10 => matches!(result, Err(CreateCatalogRunbookJobError::RevisionNotFound)),
+                11 => matches!(result, Err(CreateCatalogRunbookJobError::ChecksumMismatch)),
+                12 => matches!(result, Err(CreateCatalogRunbookJobError::DocumentNotFound)),
+                _ => false,
+            };
+            assert!(classified, "invalid case {case} returned another error");
+            assert_eq!(
+                repo.catalog_creation_calls, 0,
+                "invalid case {case} reached the write boundary"
+            );
+            assert_eq!(repo.saved_count, 0);
+            assert!(repo.saved_assignments.is_empty());
+            assert!(repo.approval_requests.is_empty());
+            assert!(repo.catalog_creation_audits.is_empty());
+        }
+    }
+
+    #[test]
+    fn catalog_creation_signing_failure_on_a_later_target_has_no_persistence_effect() {
+        struct FailingSigner(usize);
+        impl TaskEnvelopeSigner for FailingSigner {
+            type Error = &'static str;
+            fn sign(&mut self, _payload: &str) -> Result<String, Self::Error> {
+                self.0 += 1;
+                if self.0 == 2 {
+                    Err("signing unavailable")
+                } else {
+                    Ok("signature".to_owned())
+                }
+            }
+        }
+        let mut repo = catalog_creation_repository();
+        let mut signer = FailingSigner(0);
+        let mut input = catalog_runbook_input();
+        input.target_agent_ids.push("agent-2".to_owned());
+        assert!(matches!(
+            CreateCatalogRunbookJob::execute(&mut repo, &mut signer, input),
+            Err(CreateCatalogRunbookJobError::Sign("signing unavailable"))
+        ));
+        assert_eq!(signer.0, 2);
+        assert_eq!(repo.catalog_creation_calls, 0);
+        assert_eq!(repo.saved_count, 0);
+        assert!(repo.saved_assignments.is_empty());
+        assert!(repo.approval_requests.is_empty());
+        assert!(repo.catalog_creation_audits.is_empty());
+    }
+
+    #[test]
+    fn catalog_creation_conflict_returns_no_success_or_assignment_for_dispatch() {
+        for outcome in [
+            CatalogRunbookJobCreationOutcome::SelectionChanged,
+            CatalogRunbookJobCreationOutcome::DuplicateJob,
+        ] {
+            let mut repo = catalog_creation_repository();
+            repo.catalog_creation_outcome = Some(outcome);
+            let result = CreateCatalogRunbookJob::execute(
+                &mut repo,
+                &mut FakeSigner,
+                catalog_runbook_input(),
+            );
+            match outcome {
+                CatalogRunbookJobCreationOutcome::SelectionChanged => assert!(matches!(
+                    result,
+                    Err(CreateCatalogRunbookJobError::SelectionChanged)
+                )),
+                CatalogRunbookJobCreationOutcome::DuplicateJob => assert!(matches!(
+                    result,
+                    Err(CreateCatalogRunbookJobError::DuplicateJob)
+                )),
+                _ => unreachable!(),
+            }
+            assert_eq!(repo.catalog_creation_calls, 1);
+            assert_eq!(repo.saved_count, 0);
+            assert!(repo.saved_assignments.is_empty());
+            assert!(repo.approval_requests.is_empty());
+            assert!(repo.catalog_creation_audits.is_empty());
+        }
+    }
+
+    #[test]
+    fn catalog_job_invalid_approval_is_rejected_before_any_persistence() {
+        let mut repo = FakeCommandJobRepository::default();
+        let (source, revision, document) = ready_active_catalog_runbook();
+        repo.catalog_sources.push(source);
+        repo.catalog_revisions.push(revision);
+        repo.catalog_documents.push(CatalogDocumentRecord {
+            document,
+            body: remediation_runbook_document(),
+        });
+        let mut input = catalog_runbook_input();
+        input.approval_request_id.clear();
+        let result = CreateCatalogRunbookJob::execute(&mut repo, &mut FakeSigner, input);
+        assert!(matches!(
+            result,
+            Err(CreateCatalogRunbookJobError::Domain(_))
+        ));
+        assert_eq!(repo.saved_count, 0, "invalid approval must not leave a Job");
+        assert!(repo.saved_assignments.is_empty());
+        assert!(repo.approval_requests.is_empty());
     }
 
     #[test]
@@ -9112,16 +9926,11 @@ mod tests {
             document,
             body: remediation_runbook_document(),
         });
-        let mut audit = FakeAuditWriter::default();
         let mut signer = FakeSigner;
 
-        let output = CreateCatalogRunbookJob::execute(
-            &mut repo,
-            &mut audit,
-            &mut signer,
-            catalog_runbook_input(),
-        )
-        .unwrap();
+        let output =
+            CreateCatalogRunbookJob::execute(&mut repo, &mut signer, catalog_runbook_input())
+                .unwrap();
 
         assert_eq!(repo.atomic_save_count, 1);
         assert_eq!(repo.saved_assignments.len(), 1);
@@ -9144,8 +9953,7 @@ mod tests {
         );
         assert!(output.envelopes[0].signature.is_some());
         assert!(
-            audit
-                .events
+            repo.catalog_creation_audits
                 .iter()
                 .all(|event| !plain_audit_value(event).contains("tasks:"))
         );
@@ -9166,15 +9974,10 @@ mod tests {
             document,
             body: remediation_runbook_document(),
         });
-        let mut audit = FakeAuditWriter::default();
         let mut signer = FakeSigner;
 
-        let result = CreateCatalogRunbookJob::execute(
-            &mut repo,
-            &mut audit,
-            &mut signer,
-            catalog_runbook_input(),
-        );
+        let result =
+            CreateCatalogRunbookJob::execute(&mut repo, &mut signer, catalog_runbook_input());
 
         assert!(matches!(
             result,
@@ -9183,7 +9986,7 @@ mod tests {
         assert_eq!(repo.saved_count, 0);
         assert!(repo.saved_assignments.is_empty());
         assert!(repo.approval_requests.is_empty());
-        assert!(audit.events.is_empty());
+        assert!(repo.catalog_creation_audits.is_empty());
     }
 
     #[test]
@@ -9219,22 +10022,18 @@ mod tests {
         stale_input.checksum =
             "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_owned();
 
-        let mut audit = FakeAuditWriter::default();
         let mut signer = FakeSigner;
         let unready = CreateCatalogRunbookJob::execute(
             &mut unready_repo,
-            &mut audit,
             &mut signer,
             catalog_runbook_input(),
         );
         let missing = CreateCatalogRunbookJob::execute(
             &mut missing_repo,
-            &mut audit,
             &mut signer,
             catalog_runbook_input(),
         );
-        let stale =
-            CreateCatalogRunbookJob::execute(&mut stale_repo, &mut audit, &mut signer, stale_input);
+        let stale = CreateCatalogRunbookJob::execute(&mut stale_repo, &mut signer, stale_input);
 
         assert!(matches!(
             unready,
@@ -9253,7 +10052,11 @@ mod tests {
             assert!(repo.saved_assignments.is_empty());
             assert!(repo.approval_requests.is_empty());
         }
-        assert!(audit.events.is_empty());
+        assert!(
+            [&unready_repo, &missing_repo, &stale_repo]
+                .iter()
+                .all(|repo| repo.catalog_creation_audits.is_empty())
+        );
     }
 
     #[test]
@@ -9813,6 +10616,7 @@ mod tests {
             &mut audit,
             &mut signer,
             scheduled_drift_input(now),
+            &TestStorageAvailable,
         )
         .unwrap();
 
@@ -9865,6 +10669,7 @@ mod tests {
             &mut audit,
             &mut signer,
             scheduled_drift_input(now),
+            &TestStorageAvailable,
         )
         .unwrap();
 
@@ -9891,6 +10696,7 @@ mod tests {
             &mut audit,
             &mut signer,
             scheduled_drift_input(now),
+            &TestStorageAvailable,
         )
         .unwrap();
 
@@ -10347,11 +11153,20 @@ spec:
             nonce_prefix: "nonce-remediation-verify".to_owned(),
         };
 
-        let first =
-            CreateRemediationVerificationJob::execute(&mut repo, &mut signer, input.clone())
-                .unwrap();
-        let duplicate =
-            CreateRemediationVerificationJob::execute(&mut repo, &mut signer, input).unwrap();
+        let first = CreateRemediationVerificationJob::execute(
+            &mut repo,
+            &mut signer,
+            input.clone(),
+            &TestStorageAvailable,
+        )
+        .unwrap();
+        let duplicate = CreateRemediationVerificationJob::execute(
+            &mut repo,
+            &mut signer,
+            input,
+            &TestStorageAvailable,
+        )
+        .unwrap();
 
         assert!(first.created);
         assert!(!duplicate.created);
@@ -10366,6 +11181,92 @@ spec:
                 1
             ))
         );
+    }
+
+    #[test]
+    fn verification_storage_blocks_only_new_creation_and_preserves_existing_result() {
+        use fleet_domain::storage_pressure::CapacityBlockReason;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use storage_admission::{NewWorkStorageCheck, StorageAdmissionError};
+        struct Guard {
+            calls: AtomicUsize,
+            reject_at: usize,
+            reason: CapacityBlockReason,
+        }
+        impl NewWorkStorageCheck for Guard {
+            fn check_new_work(&self) -> Result<(), StorageAdmissionError> {
+                if self.calls.fetch_add(1, Ordering::Relaxed) + 1 == self.reject_at {
+                    Err(StorageAdmissionError::new(self.reason))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let mut repo = scheduled_drift_repo_fixture(SystemTime::UNIX_EPOCH);
+        repo.remediation_requests = vec![RemediationRequestRecord {
+            policy_version: Some(1),
+            ..remediation_request_record_with_job("succeeded_pending_verify", "job-remediation-1")
+        }];
+        let original = repo.remediation_requests.clone();
+        let input = CreateRemediationVerificationJobInput {
+            remediation_id: "rem-1".into(),
+            verification_job_id: "job-storage-verify".into(),
+            timeout: Duration::from_secs(30),
+            actor: "controller".into(),
+            issued_at: SystemTime::UNIX_EPOCH + Duration::from_secs(31),
+            expires_at: SystemTime::UNIX_EPOCH + Duration::from_secs(91),
+            nonce_prefix: "nonce-storage-verify".into(),
+        };
+        for (reject_at, reason) in [
+            (1, CapacityBlockReason::LowSpace),
+            (1, CapacityBlockReason::Unavailable),
+            (2, CapacityBlockReason::Stale),
+        ] {
+            let guard = Guard {
+                calls: AtomicUsize::new(0),
+                reject_at,
+                reason,
+            };
+            let result = CreateRemediationVerificationJob::execute(
+                &mut repo,
+                &mut FakeSigner,
+                input.clone(),
+                &guard,
+            );
+            assert!(
+                matches!(result, Err(CreateRemediationVerificationJobError::Storage(error)) if error.reason()==reason)
+            );
+            assert!(repo.saved_assignments.is_empty());
+            assert!(repo.remediation_verification_jobs.is_empty());
+            assert!(repo.remediation_verification_audits.is_empty());
+            assert_eq!(repo.remediation_requests, original);
+        }
+        let available = Guard {
+            calls: AtomicUsize::new(0),
+            reject_at: usize::MAX,
+            reason: CapacityBlockReason::Unavailable,
+        };
+        let first = CreateRemediationVerificationJob::execute(
+            &mut repo,
+            &mut FakeSigner,
+            input.clone(),
+            &available,
+        )
+        .unwrap();
+        assert!(first.created);
+        let blocked = Guard {
+            calls: AtomicUsize::new(0),
+            reject_at: 1,
+            reason: CapacityBlockReason::LowSpace,
+        };
+        let duplicate =
+            CreateRemediationVerificationJob::execute(&mut repo, &mut FakeSigner, input, &blocked)
+                .unwrap();
+        assert!(!duplicate.created);
+        assert_eq!(duplicate.job_id, first.job_id);
+        assert_eq!(blocked.calls.load(Ordering::Relaxed), 0);
+        assert_eq!(repo.saved_assignments.len(), 1);
+        assert_eq!(repo.remediation_requests, original);
     }
 
     #[test]
@@ -10523,7 +11424,7 @@ spec:
     }
 
     #[test]
-    fn fresh_compliant_verification_evidence_rejects_stale_noncompliant_and_mismatched_reports() {
+    fn compliant_verification_evidence_requires_exact_job_policy_and_status() {
         let mut repo = FakePolicyRepository {
             remediation_requests: vec![RemediationRequestRecord {
                 policy_version: Some(1),
@@ -10545,13 +11446,18 @@ spec:
             policy_version: 1,
             status: DriftStatus::Compliant,
             checked_at: SystemTime::UNIX_EPOCH + Duration::from_secs(20),
-            remediation_execution_completed_at: SystemTime::UNIX_EPOCH + Duration::from_secs(30),
             actor: "controller".to_owned(),
         };
-        let stale =
-            ResolveRemediationVerificationEvidence::execute(&mut repo, &mut audit, input.clone());
+        let unrelated_job = ResolveRemediationVerificationEvidence::execute(
+            &mut repo,
+            &mut audit,
+            ResolveRemediationVerificationEvidenceInput {
+                verification_job_id: "job-unrelated".to_owned(),
+                ..input.clone()
+            },
+        );
 
-        assert!(matches!(stale, Ok(None)));
+        assert!(matches!(unrelated_job, Ok(None)));
         assert_eq!(
             repo.remediation_requests[0].status,
             "succeeded_pending_verify"
@@ -10565,9 +11471,6 @@ spec:
                 &mut audit,
                 ResolveRemediationVerificationEvidenceInput {
                     status,
-                    checked_at: SystemTime::UNIX_EPOCH + Duration::from_secs(20),
-                    remediation_execution_completed_at: SystemTime::UNIX_EPOCH
-                        + Duration::from_secs(10),
                     ..input.clone()
                 },
             );
@@ -10578,9 +11481,6 @@ spec:
             &mut audit,
             ResolveRemediationVerificationEvidenceInput {
                 policy_id: "other-policy".to_owned(),
-                checked_at: SystemTime::UNIX_EPOCH + Duration::from_secs(20),
-                remediation_execution_completed_at: SystemTime::UNIX_EPOCH
-                    + Duration::from_secs(10),
                 ..input.clone()
             },
         );
@@ -10591,23 +11491,18 @@ spec:
         );
         assert!(audit.events.is_empty());
 
-        let fresh = ResolveRemediationVerificationEvidence::execute(
+        let resolved = ResolveRemediationVerificationEvidence::execute(
             &mut repo,
             &mut audit,
             ResolveRemediationVerificationEvidenceInput {
                 evidence_report_id: DriftReportId::new(2).unwrap(),
-                // A verification report can be emitted before its final TaskResult. It is
-                // still fresh when it follows the remediation execution completion.
-                checked_at: SystemTime::UNIX_EPOCH + Duration::from_secs(20),
-                remediation_execution_completed_at: SystemTime::UNIX_EPOCH
-                    + Duration::from_secs(10),
                 ..input
             },
         )
         .unwrap()
         .unwrap();
 
-        assert_eq!(fresh.remediation.status, "resolved");
+        assert_eq!(resolved.remediation.status, "resolved");
         assert_eq!(repo.remediation_requests[0].status, "resolved");
         assert_eq!(repo.remediation_verification_audits.len(), 1);
     }
@@ -10734,6 +11629,8 @@ spec:
 
     fn catalog_runbook_input() -> CreateCatalogRunbookJobInput {
         CreateCatalogRunbookJobInput {
+            strategy: CatalogJobCreationStrategy::default(),
+            target_selection: CatalogJobTargetSelection::ExplicitIds,
             source_id: "catalog-main".to_owned(),
             commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
             path: "runbooks/nginx-basic.yaml".to_owned(),
@@ -10749,6 +11646,18 @@ spec:
             approval_request_id: "approval-catalog-runbook".to_owned(),
             approval_expires_at: SystemTime::UNIX_EPOCH + Duration::from_secs(60),
         }
+    }
+
+    fn catalog_creation_repository() -> FakeCommandJobRepository {
+        let mut repo = FakeCommandJobRepository::default();
+        let (source, revision, document) = ready_active_catalog_runbook();
+        repo.catalog_sources.push(source);
+        repo.catalog_revisions.push(revision);
+        repo.catalog_documents.push(CatalogDocumentRecord {
+            document,
+            body: remediation_runbook_document(),
+        });
+        repo
     }
 
     fn ready_active_catalog_runbook() -> (CatalogSource, CatalogRevision, CatalogDocument) {
@@ -10856,6 +11765,11 @@ spec:
         catalog_revisions: Vec<CatalogRevision>,
         catalog_documents: Vec<CatalogDocumentRecord>,
         catalog_sync_operations: Vec<CatalogSyncOperation>,
+        catalog_creation_audits: Vec<AuditEvent>,
+        catalog_creation_calls: usize,
+        catalog_creation_outcome: Option<CatalogRunbookJobCreationOutcome>,
+        catalog_creation_strategy: Option<CatalogJobCreationStrategy>,
+        catalog_creation_selector: Option<CatalogJobSelectorSnapshot>,
     }
 
     impl TaskAssignmentRepository for FakeCommandJobRepository {
@@ -10892,6 +11806,45 @@ spec:
     }
 
     impl DriftCheckJobRepository for FakeCommandJobRepository {
+        fn commit_new_drift_check_job(
+            &mut self,
+            job: Job,
+            task: &DriftCheckTask,
+            assignments: &[TaskEnvelope],
+            provenance: Option<&DriftJobProvenance>,
+            storage: &dyn storage_admission::NewWorkStorageCheck,
+        ) -> Result<
+            (),
+            storage_admission::NewJobCommitError<<Self as TaskAssignmentRepository>::Error>,
+        > {
+            use storage_admission::NewJobCommitError;
+            storage
+                .check_new_work()
+                .map_err(NewJobCommitError::Storage)?;
+            let previous = (
+                self.saved_count,
+                self.atomic_save_count,
+                self.saved_drift_policy.clone(),
+                self.saved_assignments.clone(),
+            );
+            let result = self
+                .save_drift_check_job_with_assignments_and_provenance(
+                    job,
+                    task,
+                    assignments,
+                    provenance,
+                )
+                .map_err(NewJobCommitError::Repository)
+                .and_then(|()| storage.check_new_work().map_err(NewJobCommitError::Storage));
+            if result.is_err() {
+                self.saved_count = previous.0;
+                self.atomic_save_count = previous.1;
+                self.saved_drift_policy = previous.2;
+                self.saved_assignments = previous.3;
+            }
+            result
+        }
+
         fn save_drift_check_job(
             &mut self,
             _job: Job,
@@ -10952,6 +11905,35 @@ spec:
                 provenance.checksum().to_owned(),
             ));
             self.save_runbook_job_with_assignments(job, task, assignments)
+        }
+    }
+
+    impl CatalogRunbookJobCreationRepository for FakeCommandJobRepository {
+        fn commit_catalog_runbook_job(
+            &mut self,
+            creation: CatalogRunbookJobCreation<'_>,
+        ) -> Result<CatalogRunbookJobCreationOutcome, Self::Error> {
+            self.catalog_creation_calls += 1;
+            let outcome = self
+                .catalog_creation_outcome
+                .unwrap_or(CatalogRunbookJobCreationOutcome::Saved);
+            if outcome != CatalogRunbookJobCreationOutcome::Saved {
+                return Ok(outcome);
+            }
+            self.save_catalog_runbook_job_with_assignments(
+                creation.job.clone(),
+                creation.task,
+                creation.provenance,
+                creation.assignments,
+            )?;
+            if let Some(approval) = creation.approval_request {
+                self.approval_requests.push(approval.clone());
+            }
+            self.catalog_creation_audits
+                .extend_from_slice(creation.audit_events);
+            self.catalog_creation_strategy = Some(*creation.strategy);
+            self.catalog_creation_selector = Some(creation.selector_snapshot.clone());
+            Ok(outcome)
         }
     }
 
@@ -11228,10 +12210,31 @@ spec:
         rejected_assignments: Vec<(String, String)>,
         running_jobs: Vec<String>,
         expired_jobs: Vec<String>,
+        guarded_claim_calls: usize,
     }
 
     impl DispatchAssignmentRepository for FakeDispatchAssignmentRepository {
         type Error = Infallible;
+
+        fn claim_new_assignment_for_dispatch(
+            &mut self,
+            envelope: &TaskEnvelope,
+            _storage: &dyn storage_admission::NewWorkStorageCheck,
+            _clock: &dyn Fn() -> SystemTime,
+        ) -> Result<AssignmentDispatchClaim, Self::Error> {
+            // This fixture controls the persistence outcome only. Actual
+            // transaction/check/clock behavior is verified in fleet-store;
+            // App post-claim race tests stay independent of adapter read counts.
+            self.guarded_claim_calls += 1;
+            self.claim_assignment_for_dispatch(&envelope.task_id, UNIX_EPOCH)
+                .map(|claimed| {
+                    if claimed {
+                        AssignmentDispatchClaim::Claimed
+                    } else {
+                        AssignmentDispatchClaim::NotClaimed
+                    }
+                })
+        }
 
         fn list_pending_assignments(
             &self,
@@ -11288,6 +12291,8 @@ spec:
             task_id: &TaskId,
             _now: SystemTime,
             reason: &str,
+            _remediation: Option<&delivery::ControllerPreparedRemediation>,
+            _atomic_audit: Option<&AuditEvent>,
         ) -> Result<(), Self::Error> {
             self.rejected_assignments
                 .push((task_id.as_str().to_owned(), reason.to_owned()));
@@ -11341,10 +12346,18 @@ spec:
             Ok(())
         }
 
+        fn find_dispatch_remediation(
+            &self,
+            _job_id: &JobId,
+        ) -> Result<Option<RemediationRequestRecord>, Self::Error> {
+            Ok(None)
+        }
+
         fn mark_job_expired(
             &mut self,
             job_id: &JobId,
             _now: SystemTime,
+            _remediation: Option<&delivery::ControllerPreparedRemediation>,
         ) -> Result<(), Self::Error> {
             self.expired_jobs.push(job_id.as_str().to_owned());
             Ok(())
@@ -11354,6 +12367,8 @@ spec:
     #[derive(Default)]
     struct FakePendingAssignmentDispatcher {
         active_agent_ids: Vec<String>,
+        storage_guard_agent_ids: Vec<String>,
+        defer_peer_at_send: bool,
         failed_task_ids: Vec<String>,
         sent_task_ids: Vec<String>,
     }
@@ -11367,13 +12382,25 @@ spec:
                 .any(|active_agent_id| active_agent_id == agent_id.as_str())
         }
 
-        fn dispatch(&mut self, assignment: &PendingTaskAssignment) -> Result<(), Self::Error> {
+        fn supports_storage_guard(&self, agent_id: &AgentId) -> bool {
+            self.storage_guard_agent_ids
+                .iter()
+                .any(|id| id == agent_id.as_str())
+        }
+
+        fn dispatch(
+            &mut self,
+            assignment: &PendingTaskAssignment,
+        ) -> Result<AssignmentDispatchSend, Self::Error> {
+            if self.defer_peer_at_send {
+                return Ok(AssignmentDispatchSend::DeferredPeer);
+            }
             let task_id = assignment.envelope.task_id.as_str().to_owned();
             if self.failed_task_ids.iter().any(|id| id == &task_id) {
                 return Err("send failed".to_owned());
             }
             self.sent_task_ids.push(task_id);
-            Ok(())
+            Ok(AssignmentDispatchSend::Sent)
         }
     }
 
@@ -12447,6 +13474,54 @@ spec:
     }
 
     impl RemediationVerificationJobRepository for FakePolicyRepository {
+        fn commit_new_remediation_verification_job(
+            &mut self,
+            input: RemediationVerificationJobPersistenceInput,
+            storage: &dyn storage_admission::NewWorkStorageCheck,
+        ) -> Result<
+            RemediationVerificationJobSave,
+            storage_admission::NewJobCommitError<<Self as RemediationRequestRepository>::Error>,
+        > {
+            use storage_admission::NewJobCommitError;
+            if let Some(job_id) = self
+                .find_remediation_verification_job(&input.remediation_id)
+                .map_err(NewJobCommitError::Repository)?
+            {
+                return Ok(RemediationVerificationJobSave {
+                    job_id,
+                    created: false,
+                });
+            }
+            storage
+                .check_new_work()
+                .map_err(NewJobCommitError::Storage)?;
+            let previous = (
+                self.remediation_verification_jobs.clone(),
+                self.saved_drift_policies.clone(),
+                self.saved_drift_job_provenance.clone(),
+                self.saved_assignments.clone(),
+                self.remediation_verification_audits.clone(),
+            );
+            let result = self
+                .save_remediation_verification_job(input)
+                .map_err(NewJobCommitError::Repository)
+                .and_then(|saved| {
+                    storage
+                        .check_new_work()
+                        .map(|()| saved)
+                        .map_err(NewJobCommitError::Storage)
+                });
+            if result.is_err() {
+                (
+                    self.remediation_verification_jobs,
+                    self.saved_drift_policies,
+                    self.saved_drift_job_provenance,
+                    self.saved_assignments,
+                    self.remediation_verification_audits,
+                ) = previous;
+            }
+            result
+        }
         fn find_remediation_verification_job(
             &self,
             remediation_id: &str,
@@ -12513,7 +13588,15 @@ spec:
             &self,
             limit: usize,
         ) -> Result<Vec<RemediationRequestRecord>, Self::Error> {
-            Ok(self
+            self.list_pending_remediation_verification_recovery_after(None, limit)
+        }
+
+        fn list_pending_remediation_verification_recovery_after(
+            &self,
+            after: Option<&RemediationVerificationRecoveryPosition>,
+            limit: usize,
+        ) -> Result<Vec<RemediationRequestRecord>, Self::Error> {
+            let mut records = self
                 .remediation_requests
                 .iter()
                 .filter(|request| request.status == "succeeded_pending_verify")
@@ -12523,8 +13606,17 @@ spec:
                         .iter()
                         .any(|(remediation_id, _)| remediation_id == &request.id)
                 })
-                .take(limit)
                 .cloned()
+                .collect::<Vec<_>>();
+            records.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+            Ok(records
+                .into_iter()
+                .filter(|record| {
+                    after.is_none_or(|position| {
+                        (record.created_at, &record.id) > (position.created_at, &position.id)
+                    })
+                })
+                .take(limit)
                 .collect())
         }
     }
@@ -12604,6 +13696,43 @@ spec:
     }
 
     impl DriftCheckJobRepository for FakePolicyRepository {
+        fn commit_new_drift_check_job(
+            &mut self,
+            job: Job,
+            task: &DriftCheckTask,
+            assignments: &[TaskEnvelope],
+            provenance: Option<&DriftJobProvenance>,
+            storage: &dyn storage_admission::NewWorkStorageCheck,
+        ) -> Result<
+            (),
+            storage_admission::NewJobCommitError<<Self as TaskAssignmentRepository>::Error>,
+        > {
+            use storage_admission::NewJobCommitError;
+            storage
+                .check_new_work()
+                .map_err(NewJobCommitError::Storage)?;
+            let previous = (
+                self.saved_drift_policies.clone(),
+                self.saved_drift_job_provenance.clone(),
+                self.saved_assignments.clone(),
+            );
+            let result = self
+                .save_drift_check_job_with_assignments_and_provenance(
+                    job,
+                    task,
+                    assignments,
+                    provenance,
+                )
+                .map_err(NewJobCommitError::Repository)
+                .and_then(|()| storage.check_new_work().map_err(NewJobCommitError::Storage));
+            if result.is_err() {
+                self.saved_drift_policies = previous.0;
+                self.saved_drift_job_provenance = previous.1;
+                self.saved_assignments = previous.2;
+            }
+            result
+        }
+
         fn save_drift_check_job(
             &mut self,
             _job: Job,
